@@ -1085,6 +1085,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        InputTrace.focus(hasFocus);
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent e) {
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
@@ -1135,6 +1141,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
+                InputTrace.touch("DOWN " + e.getPointerCount() + "p");
                 int i = e.getActionIndex();
                 int f = fingerOf(e.getPointerId(i), true);
                 if (f >= 0) send(timeOf(e), f, PanelLink.DOWN, e.getX(i), atRim(e.getY(i)));

@@ -394,6 +394,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onResume() {
+        InputTrace.resumed();
         super.onResume();
         resumed = true;
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
@@ -404,6 +405,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        InputTrace.paused();
         resumed = false;
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
