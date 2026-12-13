@@ -363,12 +363,28 @@ final class Gpu {
         if (!cameraProvider.isFile())
             Collections.addAll(o, "--gpu-not", "cameracaptured");
         if (Device.current(c) != Device.MAC) {
+            // CA_DISABLE_PRECOMPILED_PIPELINES stays. Measured on the Adreno 830 (2026-12-13):
+            // with the local-read path in, letting CA compile against its precompiled manifest
+            // still aborts backboardd in a loop ("Metal failed to build render pipeline") —
+            // some manifest pipeline is refused beyond the alpha-plane read the local-read
+            // path serves. Until that shape is handled, the manifest stays off, and the first
+            // touch of a new surface shape compiles its pipelines at the touch (~300 ms for
+            // AssistiveTouch's menu; the device's pipeline cache blob carries them across
+            // boots where the driver's cache data covers the make).
             Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
         Collections.addAll(o, "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
+        // iOS 27 splits the blur compute kernels into their own switches. On the Adreno 830
+        // each variable-blur dispatch chain (copy_base_mip, then the downsample mips) runs
+        // 10–35 ms a frame through the imageblock emulation — AssistiveTouch's menu, for one,
+        // held every frame at 13–15 ms and every transition carried such a chain. Disabled,
+        // Core Animation blurs through render passes at the same picture, and the menu draws
+        // under the 8.3 ms budget. Measured against the compute form on this device.
+        Collections.addAll(o, "--guest-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+                "--guest-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.

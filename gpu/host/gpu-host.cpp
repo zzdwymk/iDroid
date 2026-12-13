@@ -210,6 +210,13 @@ bool g_trace = false;  // --trace: a line for each command buffer the GPU comple
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
+double g_slow_ms = 0;  // --slow MS: a line with what a command buffer holds when it ran MS or longer
+double g_slow_call_ms = 0;  // --slow-call MS: a line for a client call that took MS here or longer
+double g_diag_every_s = 0;  // --diag-every S: write rt's diagnostics and the counts every S seconds
+
+// rt's own diagnostics and the degradation counts, written now (reims_vgpu's answer.rs). The
+// library exports it; a package without it leaves the weak symbol null.
+extern "C" void rvg_write_counts(void) __attribute__((weak));
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -1374,6 +1381,11 @@ class Host {
   // fills every second, with the screen still or at its full rate.
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
+    // The completion wait is the client's thread asleep for its next frame, not a slow call.
+    if (g_slow_call_ms > 0 && micros >= g_slow_call_ms * 1000.0 &&
+        !(op == gpulink::kMethod && selector == kRgfxAccelMethodWaitCompletions))
+      say("slow call: %s %u/%#x took %.1f ms", c.name.c_str(), static_cast<unsigned>(op),
+          static_cast<unsigned>(selector), micros / 1e3);
     if (c.calls_noted.empty()) c.calls_since = now;
     auto& one = c.calls_noted[(uint64_t{op} << 32) | selector];
     one.first++;
@@ -1720,7 +1732,7 @@ class Host {
                  type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
-        if (g_trace) note_texture(struct_in, size);
+        if (g_trace || g_slow_ms > 0) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
           std::lock_guard<std::mutex> hold(lock_);
@@ -1810,7 +1822,7 @@ class Host {
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
           at += h.size;
         }
-        if (g_trace)
+        if (g_trace || g_slow_ms > 0)
           for (uint64_t at = 0; at < size; at += header_at(at).size) note_texture(struct_in + at, header_at(at).size);
         auto queue_listed = [&](uint64_t obj_id) {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2193,13 +2205,18 @@ class Host {
         if (g_verbose && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
           note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
-          if (g_trace) {
+          const double ran_ms = (done.gpu_end_ns - done.gpu_start_ns) / 1e6;
+          if (g_trace || g_slow_ms > 0) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
             auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            say("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
-                (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?");
+            if (g_slow_ms > 0 && ran_ms >= g_slow_ms)
+              say("slow %s: seq %llu ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno, ran_ms,
+                  it != posted_text_.end() ? it->second.c_str() : " ?");
+            if (g_trace)
+              say("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
+                  (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6, ran_ms,
+                  it != posted_text_.end() ? it->second.c_str() : " ?");
             if (it != posted_text_.end()) posted_text_.erase(it);
             if (posted_text_.size() > 4096) posted_text_.clear();
           }
@@ -2258,6 +2275,7 @@ class Host {
         const std::vector<uint8_t>& record = *rec_ptr;
         ++c.posted_buffers;
         c.posted_bytes += record.size();
+        const bool trace_text = g_trace || g_slow_ms > 0;  // --slow keeps the text for its slow line
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
@@ -2275,7 +2293,7 @@ class Host {
           if (h.len < sizeof h || h.len % 8 || h.len > record.size() - o) break;
           if (h.tag == 1) {
             ++c.passes;
-            if (g_trace) {
+            if (trace_text) {
               end_pass();
               in_pass = true;
               RgfxRenderPassDesc desc = {};
@@ -2323,11 +2341,11 @@ class Host {
             }
           } else if (h.tag == 2) {
             ++c.computes;
-            if (g_trace) end_pass(), text += " C";
+            if (trace_text) end_pass(), text += " C";
           } else if (h.tag == 3) {
             ++c.blits;
-            if (g_trace) end_pass(), text += " B";
-          } else if (g_trace && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
+            if (trace_text) end_pass(), text += " B";
+          } else if (trace_text && (h.tag == 5 || h.tag == 6) && h.len >= sizeof h + 16) {
             uint64_t body[2];
             memcpy(body, record.data() + o + sizeof h, sizeof body);
             char one[80];
@@ -2363,7 +2381,7 @@ class Host {
             snprintf(one, sizeof one, " s%llu,%llu+%llux%llu", (unsigned long long)d[0], (unsigned long long)d[1],
                      (unsigned long long)d[2], (unsigned long long)d[3]);
             text += one;
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
+          } else if (trace_text && h.tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && h.len >= sizeof h + 8) {
             // A compute encoder's kernel, the textures it is given and what it dispatches.
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
@@ -2371,7 +2389,7 @@ class Host {
             auto it = names_.find(id);
             kernel = it != names_.end() ? it->second : std::string("?");
             text += "[" + kernel + "]";
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
+          } else if (trace_text && h.tag == RGFX_OP_COMPUTE_SET_TEXTURE && h.len >= sizeof h + 16) {
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
             std::lock_guard<std::mutex> tracing(trace_lock_);
@@ -2385,15 +2403,15 @@ class Host {
               snprintf(one, sizeof one, "#%llx", (unsigned long long)(id & 0xffff));
               text += one;
             }
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
+          } else if (trace_text && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " block" + std::to_string(d[0]) + "x" + std::to_string(d[1]);
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
+          } else if (trace_text && h.tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH && h.len >= sizeof h + 16) {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " mem" + std::to_string(d[0]);
-          } else if (g_trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
+          } else if (trace_text && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
             // The kernel's uniforms as the client has them now: the first few of each kernel.
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2417,7 +2435,7 @@ class Host {
               }
               say("uniforms of %s at index %llu:%s", kernel.c_str(), (unsigned long long)(d[0] + k), all.c_str());
             }
-          } else if (g_trace && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
+          } else if (trace_text && (h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || h.tag == RGFX_OP_COMPUTE_DISPATCH_THREADS) &&
                      h.len >= sizeof h + 48) {
             uint64_t d[6];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -2426,7 +2444,7 @@ class Host {
                      (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[3], (unsigned long long)d[4]);
             text += one;
             ++c.dispatches;
-          } else if (g_trace && h.tag == 8) {
+          } else if (trace_text && h.tag == 8) {
             end_pass(), text += " ask";
           } else if (h.tag >= 4102 && h.tag <= 4113) {
             ++c.draws, ++pass_draws;
@@ -2435,7 +2453,7 @@ class Host {
           }
           o += h.len;
         }
-        if (g_trace) {
+        if (trace_text) {
           end_pass();
           char tail[40];
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
@@ -3264,6 +3282,14 @@ int main(int argc, char** argv) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--slow") && arg + 1 < argc) {
+      g_slow_ms = strtod(argv[++arg], nullptr);
+      g_verbose = true;
+    } else if (!strcmp(argv[arg], "--slow-call") && arg + 1 < argc) {
+      g_slow_call_ms = strtod(argv[++arg], nullptr);
+      g_verbose = true;
+    } else if (!strcmp(argv[arg], "--diag-every") && arg + 1 < argc) {
+      g_diag_every_s = strtod(argv[++arg], nullptr);
     } else if (!strcmp(argv[arg], "--env") && arg + 1 < argc) {
       // NAME=VALUE, set before the library is loaded: its own switches, for a boot's own run.
       char* pair = strdup(argv[++arg]);
@@ -3287,7 +3313,9 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--slow MS] [--slow-call MS] [--diag-every S]\n"
+            "                [--display RELAY [--mode WxH]]\n"
+            "                [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint] [--driver DIR] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -3297,6 +3325,9 @@ int main(int argc, char** argv) {
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
+            "  --slow MS        -v, and a line with what a command buffer holds when it ran MS or longer;\n"
+            "                   only the slow ones, so it can stay on (--slow-call MS: a call's own line)\n"
+            "  --diag-every S   rt's diagnostics and degradation counts on stderr every S seconds\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
@@ -3342,11 +3373,23 @@ int main(int argc, char** argv) {
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
   started.store(true);
+  if (g_diag_every_s > 0)
+    std::thread([every = g_diag_every_s] {
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(every));
+        if (rvg_write_counts) rvg_write_counts();
+      }
+    }).detach();
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
         if (sig == SIGUSR2) threads::dump_all();
-        else host.dump();
+        else {
+          host.dump();
+          // rt's own diagnostics (pipelines, first-use waits, allocation sites) and the counts.
+          if (rvg_write_counts) rvg_write_counts();
+          else say("rt diagnostics: rvg_write_counts is not in the library");
+        }
       }
   }).detach();
   say("listening on %s", path);
