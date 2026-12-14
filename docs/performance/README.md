@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # v0.6 性能改动与当前 main：官方优先的去重合并
 
+> 本页记录第一笔 v0.6 性能去重合并（`1037958`）的范围和验证，保留当时的官方基线。后续 v0.8 独有增量的当前主线整合见 [INTEGRATED-MAIN](../INTEGRATED-MAIN.md)；不要把此处单阶段字节相等检查或旧实机结果扩展为最终全部功能验证。
+
 ## 范围与基线
 
 - 官方基线：`tiann/iDroid` 的 `main`，`812261673dc2dc152d379941f415a745eff9101b`，2026-12-15 获取；当时用户 fork 的 `main` 与它一致。

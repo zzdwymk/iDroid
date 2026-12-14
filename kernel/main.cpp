@@ -37,6 +37,8 @@
 #include "iosurface.h"
 #include "memobj.h"
 #include "vm.h"
+#include "virtual_devices.hpp"
+#include "virtual_core_devices.hpp"
 
 using namespace idroid;
 
@@ -52,6 +54,7 @@ void usage() {
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--perf-traps -31,-33,-38,-3[:LIMIT]] "
+          "[--virtual-devices] [--virtual-core-devices --sep-worker PATH] [--software-sep-test] [--allow-test-unlock] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -96,6 +99,9 @@ int main(int argc, char** argv) {
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
+  bool virtual_devices_enabled = false;
+  bool virtual_core_devices_enabled = false, software_sep_test = false, allow_test_unlock = false;
+  const char* sep_worker = nullptr;
   int first_pid = -1;
   const char* envs[64];
   int nenv = 0;
@@ -151,6 +157,11 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--torch-socket") && i + 1 < argc) torch_socket = argv[++i];
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
+    else if (!strcmp(argv[i], "--virtual-devices")) virtual_devices_enabled = true;
+    else if (!strcmp(argv[i], "--virtual-core-devices")) virtual_core_devices_enabled = true;
+    else if (!strcmp(argv[i], "--sep-worker") && i + 1 < argc) sep_worker = argv[++i];
+    else if (!strcmp(argv[i], "--software-sep-test")) software_sep_test = true;
+    else if (!strcmp(argv[i], "--allow-test-unlock")) allow_test_unlock = true;
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
       // takes its display's beat from its default (60 a second) or from this variable of its
@@ -174,6 +185,15 @@ int main(int argc, char** argv) {
   if (!root || i >= argc) usage();
   envs[nenv] = nullptr;
   const char* program = argv[i];
+  if ((sep_worker || allow_test_unlock) && !virtual_core_devices_enabled) usage();
+  if (virtual_core_devices_enabled && (!sep_worker || sep_worker[0] != '/')) usage();
+  const char* program_leaf = strrchr(program, '/');
+  program_leaf = program_leaf ? program_leaf + 1 : program;
+  if (software_sep_test && (!virtual_core_devices_enabled || !sep_worker)) usage();
+  if (virtual_core_devices_enabled && !strcmp(program_leaf, "launchd")) {
+    fprintf(stderr, "ikernel: virtual core devices are stateless-test-only; initial launchd is forbidden%c", 10);
+    return 2;
+  }
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
 
   rlimit was, files;
@@ -186,6 +206,19 @@ int main(int argc, char** argv) {
          files.rlim_cur <= fileport::kPrivate ? ": too few for fileports" : "");
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (virtual_core_devices_enabled) {
+    // Resolve guest symlinks with guest-root semantics, not native realpath's
+    // interpretation of an absolute guest symlink. This prevents reasonable
+    // accidental aliases, not arbitrary malicious wrappers/native guests.
+    char hp[path::kMax], resolved[path::kMax];
+    if (!path::resolve(program, true, hp, resolved)) {
+      const char* leaf = strrchr(resolved, '/'); leaf = leaf ? leaf + 1 : resolved;
+      if (!strcmp(leaf, "launchd")) {
+        fprintf(stderr, "ikernel: resolved initial launchd is forbidden for virtual core devices%c", 10);
+        return 2;
+      }
+    }
+  }
   if (display) {
     if (!identity::configure_display(display)) usage();
     // 和 --panel 共用显示时序更新，避免缩放后仍上报固件的原始尺寸。
@@ -219,6 +252,12 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  // Native worker is created before the host starts threads or guest forks.
+  if (!virtual_core_devices::init(virtual_core_devices_enabled, sep_worker, software_sep_test, allow_test_unlock)) {
+    fprintf(stderr, "ikernel: virtual core worker initialization failed%c", 10);
+    return 2;
+  }
+  virtual_devices::init(virtual_devices_enabled);  // shared synthetic state before any fork
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes

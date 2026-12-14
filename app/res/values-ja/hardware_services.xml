@@ -1,0 +1,46 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="hw_title">接続とハードウェア</string>
+    <string name="hw_detail">ゲストのネットワーク確認、Android の位置情報と Bluetooth、ローカル仮想シリアル番号</string>
+    <string name="hw_scope">Android の権限を許可したり、ホストのアダプターをオンにしたりしても、iOS の機能が接続されたことにはなりません。</string>
+    <string name="hw_network_scope">既存のゲスト診断で、Android の接続とゲストの IPv4・DNS・HTTPS を区別できます。Apple へのサインインや App Store への接続を確認するものではありません。</string>
+    <string name="hw_location_title">実験用の位置情報スナップショット</string>
+    <string name="hw_location_toggle">前面でのスナップショット収集を許可</string>
+    <string name="hw_location_off">実験用スナップショットはオフです。公式の iOS 位置情報ブリッジは無効になりません。</string>
+    <string name="hw_location_on">Android の権限を許可し、実験用スナップショットを有効にしています。メインの iOS 画面がアクティブな間だけ収集します。設定画面、バックグラウンド、ピクチャー イン ピクチャーでは収集しません。</string>
+    <string name="hw_location_permission">Android の位置情報権限がありません。スイッチをオンにすると、権限を明示的に要求できます。</string>
+    <string name="hw_location_pending">Android の権限の応答を待っています。許可されるまで収集はオフのままです。</string>
+    <string name="hw_location_denied">権限が許可されませんでした。収集はオフのままで、許可を自動で再要求しません。</string>
+    <string name="hw_location_unavailable">Android の権限要求を開けませんでした。収集はオフのままです。</string>
+    <string name="hw_location_scope">このスイッチは実験用の非公開ホストスナップショットだけを制御し、ゲストはそのデータを利用していません。別の公式 iOS 位置情報ブリッジは独自の権限とライフサイクルで動作し、このスイッチでは無効になりません。おおよその位置情報も利用できます。バックグラウンドや Android の模擬位置情報は要求しません。この状態はマップの測位成功を確認するものではありません。</string>
+    <string name="hw_location_android_settings">Android の位置情報設定を開く</string>
+    <string name="hw_bluetooth_title">Android の Bluetooth（ホストのみ）</string>
+    <string name="hw_bt_inactive">現在、Android のアダプターを監視していません。</string>
+    <string name="hw_bt_permission">Android の Bluetooth 権限が必要です。</string>
+    <string name="hw_bt_absent">Android の Bluetooth アダプターが見つかりません。</string>
+    <string name="hw_bt_off">Android のアダプターはオフです。</string>
+    <string name="hw_bt_turning_on">Android のアダプターをオンにしています。まだオンではありません。</string>
+    <string name="hw_bt_on">Android のアダプターはオンです。iOS の Bluetooth は未接続のままです。</string>
+    <string name="hw_bt_turning_off">Android のアダプターをオフにしています。</string>
+    <string name="hw_bt_unknown">Android のアダプターの状態は不明です。</string>
+    <string name="hw_bt_permission_button">Android の Bluetooth 権限を要求</string>
+    <string name="hw_bt_enable_button">Android に Bluetooth の有効化を依頼</string>
+    <string name="hw_bt_scope">Android の権限とアダプターの状態だけを確認します。iOS の Bluetooth HCI / bluetoothd への通信経路は未接続です。これらのボタンで機器のスキャンやペアリングは行わず、Android の同意画面なしに Bluetooth を有効にすることもありません。</string>
+    <string name="hw_bt_request_started">Android の同意を要求しました。アダプターの状態を再確認します。同意しただけでは、Bluetooth がオンになった証拠にはなりません。</string>
+    <string name="hw_bt_request_permission">まず Android の Bluetooth 権限を要求してください。有効化は要求していません。</string>
+    <string name="hw_bt_request_busy">Android の同意要求がすでに進行中です。</string>
+    <string name="hw_bt_request_transition">Android のアダプターの切り替えが終わってから、もう一度確認してください。</string>
+    <string name="hw_bt_request_unavailable">この Android の要求は利用できません。機器のスキャン、ペアリング、自動有効化は行っていません。</string>
+    <string name="hw_serial_title">ローカル仮想シリアル番号</string>
+    <string name="hw_serial_detail">選択したローカルテスト値：%1$s。インストール済みで電源オフのゲストに明示的に適用します。</string>
+    <string name="hw_serial_scope">このローカルテスト用の識別値は実際の Apple のシリアル番号ではありません。Android のシリアル番号を変更せず、Apple のサービスの制限を解除したり Bluetooth を接続したりするものでもありません。適用前に iOS の電源を切り、ファームウェアの準備を終了してください。シリアル番号のレジストリだけを更新し、ファームウェアの再インストールや自動再起動は行いません。</string>
+    <string name="hw_serial_apply">仮想シリアル番号を適用</string>
+    <string name="hw_serial_input">8～32 文字の英大文字または数字</string>
+    <string name="hw_serial_invalid">A～Z と 0～9 のみで、8～32 文字を入力してください。</string>
+    <string name="hw_serial_progress">使用中のルート書き込みプロセスを確認し、バックグラウンドで更新しています。コマンドの待機時間は最大 30 秒です…</string>
+    <string name="hw_serial_done">ローカル仮想シリアル番号 %1$s を保存しました。次回の iOS 起動後に表示されます。iOS は再起動していません。</string>
+    <string name="hw_serial_timeout">更新がタイムアウトし、最終状態を確認できません。次のレジストリ更新で選択値が適用される可能性があります。明示的に再試行する前に serial-update.log を確認してください。</string>
+    <string name="hw_serial_failed">シリアル番号の更新を確認できませんでした。非公開の serial-update.log を確認してください。以前の値が保持されたとは限りません。</string>
+    <string name="hw_serial_busy_guest">未適用：先に iOS の電源を切り、ファームウェアの準備を完了してください。ゲストを自動停止していません。</string>
+    <string name="hw_serial_no_root">未適用：インストール済みのファームウェアルートと、パッケージに含まれる fwprep 実行ファイルが必要です。</string>
+</resources>

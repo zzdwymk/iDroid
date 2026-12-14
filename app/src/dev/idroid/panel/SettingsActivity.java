@@ -44,7 +44,15 @@ import java.io.InputStream;
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
-    private enum Page { MAIN, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    private enum Page { MAIN, HARDWARE, ABOUT, LICENSES, TEXT, MAC_DESKTOP }
+    static final String HW_PREFS = "hardware-bridges";
+    // Controls only VirtualLocationLink; the official LocationLink retains its own lifecycle.
+    static final String LOCATION_ENABLED = "location-enabled";
+    private static final int LOCATION_REQUEST = 7303;
+    private static final String LOCAL_SERIAL = "local-serial";
+    private static final String DEFAULT_SERIAL = "IDROID000001";
+    private static final java.util.concurrent.atomic.AtomicBoolean SERIAL_UPDATING =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     private Ui ui;
     private int WHITE, GREY, GREEN, RED;  // the palette (Ui), under the names the code reads
@@ -64,6 +72,11 @@ public final class SettingsActivity extends Activity {
     private TextView updateDetail, logsDetail, desktopDetail;
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private AlertDialog crashes;
+    private BluetoothLink bluetooth;
+    private TextView bluetoothDetail, locationDetail, serialDetail;
+    private android.widget.Switch locationToggle;
+    private boolean updatingLocationToggle, locationPermissionPending;
+    private String locationHint, serialHint;
     private DisplayManager displayManager;
     private final DisplayManager.DisplayListener desktopDisplayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { refreshDesktopIfVisible(); }
@@ -86,6 +99,7 @@ public final class SettingsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         diagnostics.resume();
+        if (bluetooth != null) bluetooth.onStart();
         if (Device.current(this) == Device.MAC) {
             if (displayManager == null) displayManager = getSystemService(DisplayManager.class);
             if (displayManager != null) {
@@ -101,9 +115,13 @@ public final class SettingsActivity extends Activity {
             else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
         resumedOnce = true;
+        updateLocationDetail();
+        updateSerialDetail();
+        if (bluetooth != null) bluetooth.refresh();
     }
 
     @Override protected void onStop() {
+        if (bluetooth != null) bluetooth.onStop();
         diagnostics.pause();
         if (displayManager != null) displayManager.unregisterDisplayListener(desktopDisplayListener);
         if (crashes != null) crashes.dismiss();
@@ -115,6 +133,7 @@ public final class SettingsActivity extends Activity {
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
+        if (bluetooth != null) bluetooth.onActivityResult(request, result, data);
     }
 
     @Override
@@ -126,6 +145,7 @@ public final class SettingsActivity extends Activity {
         GREY = ui.textSecondary;
         GREEN = ui.ok;
         RED = ui.error;
+        bluetooth = new BluetoothLink(this, this::onBluetoothSnapshot);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(ui.bg);
@@ -164,6 +184,9 @@ public final class SettingsActivity extends Activity {
             page = Page.valueOf(saved.getString("page", Page.MAIN.name()));
             textAsset = saved.getString("text");
             showDesktopSetup = saved.getBoolean("desktop_setup", false);
+            locationPermissionPending = saved.getBoolean("location-request", false);
+            locationHint = saved.getString("location-hint");
+            serialHint = saved.getString("serial-hint");
         }
         if (Build.VERSION.SDK_INT >= 33) takeBack();
         render();
@@ -175,6 +198,9 @@ public final class SettingsActivity extends Activity {
         out.putString("page", page.name());
         out.putString("text", textAsset);
         out.putBoolean("desktop_setup", showDesktopSetup);
+        out.putBoolean("location-request", locationPermissionPending);
+        out.putString("location-hint", locationHint);
+        out.putString("serial-hint", serialHint);
     }
 
     @android.annotation.TargetApi(33)
@@ -204,10 +230,15 @@ public final class SettingsActivity extends Activity {
     }
 
     private void render() {
+        // A restored hardware page must not expose controls for another guest type.
+        if (page == Page.HARDWARE && !Device.current(this).ios()) page = Page.MAIN;
         body.removeAllViews();
         updateDetail = logsDetail = desktopDetail = null;
+        bluetoothDetail = locationDetail = serialDetail = null;
+        locationToggle = null;
         switch (page) {
             case MAIN: main(); break;
+            case HARDWARE: hardware(); break;
             case ABOUT: about(); break;
             case LICENSES: licenses(); break;
             case TEXT: text(); break;
@@ -247,6 +278,7 @@ public final class SettingsActivity extends Activity {
         if (!deleting && Kernel.trash(this).exists())
             finishDeleting(null);  // what a deletion the app was ended in left
         if (current.ios()) {
+            row(g, getString(R.string.hw_title), getString(R.string.hw_detail), v -> go(Page.HARDWARE));
             row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                     v -> InstallActivity.pick(this));
             row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
@@ -366,6 +398,260 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void hardware() {
+        title.setText(R.string.hw_title);
+        paragraph(getString(R.string.hw_scope));
+        Device current = Device.current(this);
+        if (!current.ios()) return;
+        LinearLayout g = group(getString(R.string.net_check));
+        row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
+                v -> NetworkCheck.show(this, current));
+        ui.footer(g, getString(R.string.hw_network_scope));
+
+        g = group(getString(R.string.hw_location_title));
+        locationToggle = ui.switchRow(g, getString(R.string.hw_location_toggle), null,
+                hardwarePrefs().getBoolean(LOCATION_ENABLED, false), (button, checked) -> {
+                    if (!updatingLocationToggle) setLocationFromUser(checked);
+                });
+        locationDetail = hardwareStatus(g);
+        updateLocationDetail();
+        row(g, getString(R.string.hw_location_android_settings), null, v -> {
+            try { startActivity(new android.content.Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)); }
+            catch (RuntimeException e) { toast(R.string.hw_location_unavailable); }
+        });
+        ui.footer(g, getString(R.string.hw_location_scope));
+
+        g = group(getString(R.string.hw_bluetooth_title));
+        bluetoothDetail = hardwareStatus(g);
+        onBluetoothSnapshot(bluetooth.snapshot());
+        ui.button(g, getString(R.string.hw_bt_permission_button),
+                v -> bluetoothRequest(bluetooth.requestPermissionFromUser()));
+        ui.button(g, getString(R.string.hw_bt_enable_button),
+                v -> bluetoothRequest(bluetooth.requestEnableFromUser()));
+        ui.footer(g, getString(R.string.hw_bt_scope));
+
+        g = group(getString(R.string.hw_serial_title));
+        row(g, getString(R.string.hw_serial_apply), getString(R.string.hw_serial_detail,
+                hardwarePrefs().getString(LOCAL_SERIAL, DEFAULT_SERIAL)), v -> chooseSerial());
+        serialDetail = hardwareStatus(g);
+        updateSerialDetail();
+        ui.footer(g, getString(R.string.hw_serial_scope));
+    }
+
+    private TextView hardwareStatus(LinearLayout g) {
+        TextView t = label(g, "", 13, GREY);
+        t.setPadding(dp(16), dp(8), dp(16), dp(14));
+        return t;
+    }
+
+    private android.content.SharedPreferences hardwarePrefs() {
+        return getSharedPreferences(HW_PREFS, MODE_PRIVATE);
+    }
+
+    private void updateLocationDetail() {
+        boolean enabled = hardwarePrefs().getBoolean(LOCATION_ENABLED, false);
+        boolean granted = VirtualLocationLink.hasPermission(this);
+        if (locationToggle != null) {
+            updatingLocationToggle = true;
+            locationToggle.setChecked(enabled);
+            locationToggle.setEnabled(!locationPermissionPending);
+            updatingLocationToggle = false;
+        }
+        if (locationDetail != null) locationDetail.setText(locationPermissionPending
+                ? getString(R.string.hw_location_pending) : locationHint != null ? locationHint
+                : getString(enabled ? (granted ? R.string.hw_location_on : R.string.hw_location_permission)
+                        : R.string.hw_location_off));
+    }
+
+    /** Only a user's switch-on can request permission; a denial never retries itself. */
+    private void setLocationFromUser(boolean checked) {
+        locationHint = null;
+        if (!checked) {
+            hardwarePrefs().edit().putBoolean(LOCATION_ENABLED, false).apply();
+        } else if (VirtualLocationLink.hasPermission(this)) {
+            hardwarePrefs().edit().putBoolean(LOCATION_ENABLED, true).apply();
+        } else if (!locationPermissionPending) {
+            hardwarePrefs().edit().putBoolean(LOCATION_ENABLED, false).apply();
+            locationPermissionPending = true;
+            try {
+                requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION,
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION}, LOCATION_REQUEST);
+            } catch (RuntimeException e) {
+                locationPermissionPending = false;
+                locationHint = getString(R.string.hw_location_unavailable);
+            }
+        }
+        updateLocationDetail();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (bluetooth != null) bluetooth.onRequestPermissionsResult(request, permissions, results);
+        if (request != LOCATION_REQUEST) return;
+        boolean requested = locationPermissionPending;
+        locationPermissionPending = false;
+        boolean granted = requested && VirtualLocationLink.hasPermission(this);
+        hardwarePrefs().edit().putBoolean(LOCATION_ENABLED, granted).apply();
+        locationHint = granted ? null : getString(R.string.hw_location_denied);
+        updateLocationDetail();
+    }
+
+    private void onBluetoothSnapshot(BluetoothSnapshot snapshot) {
+        if (bluetoothDetail == null) return;
+        int text;
+        switch (snapshot.status) {
+            case INACTIVE: text = R.string.hw_bt_inactive; break;
+            case PERMISSION_REQUIRED: text = R.string.hw_bt_permission; break;
+            case NO_ADAPTER: text = R.string.hw_bt_absent; break;
+            case OFF: text = R.string.hw_bt_off; break;
+            case TURNING_ON: text = R.string.hw_bt_turning_on; break;
+            case ON: text = R.string.hw_bt_on; break;
+            case TURNING_OFF: text = R.string.hw_bt_turning_off; break;
+            default: text = R.string.hw_bt_unknown;
+        }
+        bluetoothDetail.setText(text);
+    }
+
+    private void bluetoothRequest(BluetoothLink.RequestResult result) {
+        int text;
+        switch (result) {
+            case STARTED: text = R.string.hw_bt_request_started; break;
+            case PERMISSION_REQUIRED: text = R.string.hw_bt_request_permission; break;
+            case IN_PROGRESS: text = R.string.hw_bt_request_busy; break;
+            case WAIT_FOR_TRANSITION: text = R.string.hw_bt_request_transition; break;
+            case ALREADY_GRANTED:
+            case ALREADY_ENABLED:
+            case NO_ADAPTER: onBluetoothSnapshot(bluetooth.snapshot()); return;
+            default: text = R.string.hw_bt_request_unavailable;
+        }
+        toast(text);
+    }
+
+    private void toast(int text) {
+        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show();
+    }
+
+    private void updateSerialDetail() {
+        if (serialDetail != null) serialDetail.setText(SERIAL_UPDATING.get()
+                ? getString(R.string.hw_serial_progress) : serialHint == null ? "" : serialHint);
+    }
+
+    private void chooseSerial() {
+        if (SERIAL_UPDATING.get()) { toast(R.string.hw_serial_progress); return; }
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine();
+        input.setHint(R.string.hw_serial_input);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(32)});
+        input.setText(hardwarePrefs().getString(LOCAL_SERIAL, DEFAULT_SERIAL));
+        LinearLayout content = new LinearLayout(this);
+        content.setPadding(dp(20), 0, dp(20), 0);
+        content.addView(input, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.hw_serial_title)
+                .setMessage(R.string.hw_serial_scope).setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.hw_serial_apply, null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = input.getText().toString();
+            if (!value.matches("[A-Z0-9]{8,32}")) {
+                input.setError(getString(R.string.hw_serial_invalid));
+                return;
+            }
+            if (!SERIAL_UPDATING.compareAndSet(false, true)) return;
+            dialog.dismiss();
+            serialHint = null;
+            updateSerialDetail();
+            final android.content.Context app = getApplicationContext();
+            final Device device = Device.current(this);
+            new Thread(() -> updateSerial(app, device, value), "serial-update").start();
+        });
+    }
+
+    /** Narrow registry command only. Its output goes to a file, never a blocking UI pipe. */
+    private void updateSerial(android.content.Context app, Device device, String value) {
+        int outcome = R.string.hw_serial_failed;
+        Process child = null;
+        try {
+            // Kernel.boot/switchTo/shutdown use this same monitor, preventing an app boot
+            // from racing this registry update. Every potentially slow check is off the UI.
+            synchronized (Kernel.class) {
+                if (device != Device.current(app) || !device.ios() || DownloadService.running()
+                        || Kernel.onEnd != null || (Kernel.started() && !Kernel.ended())
+                        || nativeRootWriterPresent()) {
+                    outcome = R.string.hw_serial_busy_guest;
+                } else {
+                    java.io.File home = device.home(app);
+                    java.io.File root = new java.io.File(home, "root");
+                    java.io.File tool = new java.io.File(app.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+                    if (!new java.io.File(root, "sbin/launchd").isFile() || !tool.isFile()) {
+                        outcome = R.string.hw_serial_no_root;
+                    } else {
+                        child = new ProcessBuilder(tool.getPath(), "registry", "-root", root.getPath(),
+                                "-serial", value).directory(home).redirectErrorStream(true)
+                                .redirectOutput(new java.io.File(home, "serial-update.log")).start();
+                        if (!child.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                            child.destroyForcibly();
+                            child.waitFor(1, java.util.concurrent.TimeUnit.SECONDS);
+                            // The command may already have stored configuration before timeout.
+                            outcome = R.string.hw_serial_timeout;
+                        } else if (child.exitValue() == 0) {
+                            app.getSharedPreferences(HW_PREFS, MODE_PRIVATE).edit()
+                                    .putString(LOCAL_SERIAL, value).apply();
+                            outcome = R.string.hw_serial_done;
+                        }
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            outcome = R.string.hw_serial_timeout;
+        } catch (IOException | RuntimeException e) {
+            android.util.Log.w("iDroid", "Virtual serial registry update not confirmed", e);
+        } finally {
+            if (child != null && child.isAlive()) child.destroyForcibly();
+            SERIAL_UPDATING.set(false);
+        }
+        final int result = outcome;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || device != Device.current(this)) return;
+            serialHint = result == R.string.hw_serial_done ? getString(result, value) : getString(result);
+            updateSerialDetail();
+        });
+    }
+
+    /** Fail closed for an unreadable same-UID process, and detect a prior app's guest too. */
+    private static boolean nativeRootWriterPresent() {
+        java.io.File[] entries = new java.io.File("/proc").listFiles();
+        if (entries == null) return true;
+        int uid = android.os.Process.myUid(), self = android.os.Process.myPid();
+        for (java.io.File entry : entries) {
+            int pid;
+            try { pid = Integer.parseInt(entry.getName()); }
+            catch (NumberFormatException e) { continue; }
+            if (pid == self) continue;
+            try {
+                if (android.system.Os.stat(entry.getPath()).st_uid != uid) continue;
+            } catch (android.system.ErrnoException e) {
+                // Other UIDs may not even expose a readable proc directory.
+                continue;
+            }
+            try {
+                String exe = android.system.Os.readlink(entry.getPath() + "/exe");
+                if (exe.endsWith(" (deleted)")) exe = exe.substring(0, exe.length() - 10);
+                String name = exe.substring(exe.lastIndexOf('/') + 1);
+                if ("libikernel.so".equals(name) || "ikernel".equals(name)
+                        || "libfwprep.so".equals(name) || "fwprep".equals(name)) return true;
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != android.system.OsConstants.ENOENT
+                        && e.errno != android.system.OsConstants.ESRCH) return true;
+            }
+        }
+        return false;
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

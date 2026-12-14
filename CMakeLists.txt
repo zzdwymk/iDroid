@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 cmake_minimum_required(VERSION 3.22)
-project(idroid LANGUAGES CXX ASM)
+project(idroid LANGUAGES C CXX ASM)
 
 # Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
+# The owned GPS model is C, not C++: keep its C11 ABI and compiler flags separate.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
+add_compile_options(-Wall -Wextra -Wno-unused-parameter
+                    $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
+                    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
 add_executable(ikernel
@@ -45,6 +50,9 @@ add_executable(ikernel
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp
+  kernel/virtual_devices.cpp
+  kernel/virtual_core_devices.cpp
+  guest/location/virtual_gps.c
   kernel/battery.cpp
   kernel/sensors.cpp
   kernel/torch.cpp
@@ -54,4 +62,5 @@ add_executable(ikernel
   kernel/kevent.cpp
 )
 target_include_directories(ikernel PRIVATE kernel)
+target_link_libraries(ikernel PRIVATE m)
 target_link_options(ikernel PRIVATE -static)

@@ -39,6 +39,9 @@
 #include "signals.h"
 #include "vm.h"
 #include "wifi.h"
+#include "virtual_devices.hpp"
+#include "virtual_core_devices.hpp"
+#include "software_sep_test.hpp"
 
 namespace idroid::iokit {
 
@@ -909,6 +912,64 @@ void size_disk() {
   }
 }
 
+// Explicit test-only devices. No Apple Bluetooth/GPS class or registry rewrite.
+void add_idroid_virtual_devices() {
+  if (!virtual_devices::present()) return;
+  int parent = 0;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  auto str = [](const char* text) {
+    Value value;
+    value.t = Value::kString;
+    value.s = text;
+    return value;
+  };
+  const char* services[] = {IDROID_VD_BLUETOOTH_SERVICE, IDROID_VD_GPS_SERVICE};
+  const char* clients[] = {"iDroidVirtualBluetoothUserClient", "iDroidVirtualGPSUserClient"};
+  for (size_t i = 0; i < 2; ++i) {
+    Node n;
+    n.name = n.cls = services[i];
+    n.chain = {services[i], "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    n.parent = parent;
+    n.props.t = Value::kDict;
+    n.props.dict = {{"IOClass", str(services[i])}, {"IOUserClientClass", str(clients[i])},
+                    {"iDroidSource", str("SIMULATED")},
+                    {"iDroidWireVersion", make_num(IDROID_VD_VERSION, 32)}};
+    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  }
+}
+
+// Self-owned software services only; never replace Apple registry entries.
+void add_idroid_virtual_core_devices() {
+  if (!virtual_core_devices::present()) return;
+  int parent = 0; uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  auto str = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
+  auto flag = [](bool b) { Value v; v.t = Value::kBool; v.b = b; return v; };
+  const char* services[] = {IDROID_VC_SEP_SERVICE, IDROID_VC_BASEBAND_SERVICE};
+  for (const char* service : services) {
+    Node n; n.name = n.cls = service;
+    n.chain = {service, "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top; n.planes = 1; n.parent = parent; n.props.t = Value::kDict;
+    const std::string client = n.cls + "UserClient";
+    n.props.dict = {{"IOClass", str(service)}, {"IOUserClientClass", str(client.c_str())},
+      {"iDroidSource", str(n.cls == IDROID_VC_SEP_SERVICE ? "SOFTWARE_SIMULATED" : "SIMULATED")},
+      {"iDroidWireVersion", make_num(IDROID_VC_VERSION, 32)},
+      {"iDroidHardwareProtected", flag(false)}, {"iDroidAppleCredentials", flag(false)}};
+    g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  }
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -924,6 +985,8 @@ void load() {
     g_nodes[0].name = "Root";
     g_nodes[0].cls = "IORegistryEntry";
     g_nodes[0].planes = 3;
+    add_idroid_virtual_devices();
+    add_idroid_virtual_core_devices();
     return;
   }
   std::vector<uint8_t> buf;
@@ -951,6 +1014,8 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  add_idroid_virtual_devices();
+  add_idroid_virtual_core_devices();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -2576,6 +2641,88 @@ bool accepting(const std::string& cls) {
          cls == "IOHIDSystem";
 }
 
+// Bounded decoder for our synchronous public IOConnectCallStructMethod path.
+// Check the entire MIG envelope BEFORE accessing OOL pointers/mutating the model.
+// The legacy Reader and existing firmware clients are intentionally unchanged.
+void virtual_connect_method(const Request& rq, ReplySpec& out, const std::string& cls) {
+  const bool core = virtual_core_devices::owns(cls);
+  const size_t max_input = core ? virtual_core_devices::kMaxInput : virtual_devices::kMaxInput;
+  const size_t max_output = core ? virtual_core_devices::kMaxOutput : virtual_devices::kMaxOutput;
+  if (rq.id != 2865) { out.ret = kIOReturnUnsupported; return; }
+  if (!rq.data || rq.data_size < 52) { out.ret = kIOReturnBadArgument; return; }
+  const uint8_t* p = rq.data;
+  auto u32 = [&]() { uint32_t value; memcpy(&value, p, 4); p += 4; return value; };
+  auto u64 = [&]() { uint64_t value; memcpy(&value, p, 8); p += 8; return value; };
+  const uint32_t selector = u32();
+  if (u32() != 0) { out.ret = kIOReturnBadArgument; return; }  // scalar input count
+  const uint32_t inline_size = u32();
+  const uint64_t padded = (uint64_t{inline_size} + 3) & ~uint64_t{3};
+  if (inline_size > max_input || padded + 52 != rq.data_size) {
+    out.ret = kIOReturnBadArgument;
+    return;
+  }
+  const uint8_t* input = p;
+  size_t input_size = inline_size;
+  p += padded;
+  const uint64_t ool_input = u64(), ool_input_size = u64();
+  const uint32_t inline_output = u32(), scalar_output = u32();
+  const uint64_t ool_output = u64(), ool_output_size = u64();
+  if (scalar_output || inline_output > max_output ||
+      ool_input_size > max_input || ool_output_size > max_output ||
+      (bool(ool_input) != bool(ool_input_size)) || ool_output || ool_output_size ||
+      (ool_input && inline_size)) {
+    out.ret = kIOReturnBadArgument;
+    return;
+  }
+  if (ool_input) {
+    if (!vm::range_in_guest(ool_input, ool_input_size)) { out.ret = kIOReturnBadArgument; return; }
+    input = reinterpret_cast<const uint8_t*>(ool_input);
+    input_size = static_cast<size_t>(ool_input_size);
+  }
+  // Every owned v1 output is <=608 bytes: require inband output so a bad guest
+  // OOL output cannot consume a queued packet before copyout fails.
+  const size_t output_size = inline_output;
+  // Own wire buffers before locking; no guest/stack pointer enters the shared arena.
+  uint8_t owned_input[virtual_devices::kMaxInput]{};
+  uint8_t owned_output[virtual_core_devices::kMaxOutput]{};
+  if (ool_input) {
+    if (!trap::copy_in(owned_input, ool_input, input_size)) { out.ret = kIOReturnBadArgument; return; }
+  } else if (input_size) memcpy(owned_input, input, input_size);
+  out.ret = core ? virtual_core_devices::method(cls, selector, {owned_input, input_size},
+                                               {owned_output, output_size}) :
+                   virtual_devices::method(cls, selector, {owned_input, input_size},
+                                           {owned_output, output_size});
+  if (out.ret) return;
+  out.inband(owned_output, static_cast<uint32_t>(output_size));
+  out.u32(0);  // scalar output count
+  out.u64(0);  // no OOL output in v1
+}
+
+// Narrow stateless-test branch for the already known AKS 10/11 signatures.
+// Default firmware path and matching old IDKW envelopes remain untouched. No
+// other Apple selector, passcode, keybag, persistence or identity is implemented.
+bool software_sep_test_method(const Request& rq, ReplySpec& out) {
+  software_sep_test::Decoded decoded;
+  const auto result = software_sep_test::decode(virtual_core_devices::compatibility_enabled(),
+      rq.id, rq.data ? std::span<const uint8_t>{rq.data, rq.data_size} : std::span<const uint8_t>{}, decoded);
+  switch (result) {
+  case software_sep_test::Result::NotHandled: return false;
+  case software_sep_test::Result::BadArgument: out.ret = kIOReturnBadArgument; return true;
+  case software_sep_test::Result::NoSpace: out.ret = kIOReturnNoSpace; return true;
+  case software_sep_test::Result::Unsupported: out.ret = kIOReturnUnsupported; return true;
+  case software_sep_test::Result::Ready: break;
+  }
+  uint8_t bytes[40]{};
+  out.ret = virtual_core_devices::compatibility_wrap(decoded.unwrap,
+      decoded.domain, decoded.input, {bytes, decoded.output_size});
+  if (out.ret) return true;
+  out.inband(bytes, decoded.output_size);
+  out.u32(decoded.scalar_count);
+  if (decoded.scalar_count) out.u64(decoded.domain);
+  out.u64(0);
+  return true;
+}
+
 // The layout properties of an IOSurface creation dictionary.
 uint64_t num_of(const Value& d, const char* key) {
   const Value* v = d.get(key);
@@ -2669,7 +2816,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2800: {  // io_object_get_class
       if (kind == Kobj::kIoIterator) { out.cstr("IOUserIterator", 15); return true; }
-      if (kind == Kobj::kIoConnect) { out.cstr("IOUserClient", 13); return true; }
+      if (kind == Kobj::kIoConnect) {
+        if (conn) {
+          const auto& cls = g_nodes[conn->node].cls;
+          if (virtual_devices::owns(cls) || virtual_core_devices::owns(cls)) {
+            const std::string client = cls + "UserClient";
+            out.cstr(client.c_str(), client.size() + 1);
+            return true;
+          }
+        }
+        out.cstr("IOUserClient", 13);
+        return true;
+      }
       if (!need_node()) return true;
       const std::string& c = g_nodes[node].cls;
       out.cstr(c.c_str(), c.size() + 1);
@@ -3044,8 +3202,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
+      if ((virtual_devices::owns(g_nodes[node].cls) || virtual_core_devices::owns(g_nodes[node].cls)) && rq.data_size < 4) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       uint32_t type = rd.u32();
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
+      if (virtual_devices::owns(g_nodes[node].cls)) {
+        if (int32_t r = virtual_devices::open(g_nodes[node].cls, type)) { out.ret = r; return true; }
+      }
+      if (virtual_core_devices::owns(g_nodes[node].cls)) {
+        if (int32_t r = virtual_core_devices::open(g_nodes[node].cls, type)) { out.ret = r; return true; }
+      }
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
         // that is handed it reads the same.
@@ -3101,6 +3269,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
+      if (conn) {
+        const auto& cls = g_nodes[conn->node].cls;
+        if (virtual_devices::owns(cls) || virtual_core_devices::owns(cls)) {
+          virtual_connect_method(rq, out, cls);
+          return true;
+        }
+        if (cls == "AppleKeyStore" && software_sep_test_method(rq, out)) return true;
+      }
       // The GPU bundle's calls are every frame's: in the log only with the traps.
       const bool event_port = kind == Kobj::kIoConnect && (rq.kobj_data & gpu::kEventPortTag);
       const bool gpu_call = (event_port || (conn && conn->type == gpu::kBundleClient &&

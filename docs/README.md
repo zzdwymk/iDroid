@@ -4,6 +4,8 @@ Developer and technical documentation for iDroid.
 
 ## Documents
 
+- [Current official-first main integration](INTEGRATED-MAIN.md) — v0.6/v0.8 overlap decisions, independent opt-in interfaces and verified limits.
+
 - [Architecture & layout](architecture.md) — how `ikernel`, the Android app, firmware
   preparation (`fwprep`), and the panel/audio links work, plus the full repository layout.
 - [Building & staging](building.md) — build toolchains, building every component, deploying

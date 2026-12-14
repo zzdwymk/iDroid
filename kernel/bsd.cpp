@@ -238,6 +238,18 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   char host_path[path::kMax];
   bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
   if (int e = at_path(dirfd, p, follow, host_path)) return Sys::fail(e);
+  // /dev is passed through to the host. Linux normally refuses reopening a
+  // socket through /dev/fd, but reject the exact private alias explicitly.
+  if (!strncmp(host_path, "/dev/fd/", 8)) {
+    const char* digits = host_path + 8; uint64_t fd = 0;
+    bool numeric = *digits != 0;
+    for (const char* q = digits; *q; ++q) {
+      if (*q < '0' || *q > '9' || fd > (UINT32_MAX - 9) / 10) { numeric = false; break; }
+      fd = fd * 10 + static_cast<unsigned>(*q - '0');
+    }
+    if (numeric && fd <= INT32_MAX && fileport::is_native_endpoint(static_cast<int>(fd)))
+      return Sys::fail(d::EBADF_);
+  }
   int lflags = d::open_flags_to_linux(dflags, host_path);
   // Keep O_NOFOLLOW on host open(2) for "/.nofollow/" paths so a concurrent swap of the
   // final component to a symlink after path::resolve() cannot open or truncate its target.
@@ -1316,7 +1328,48 @@ static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, ui
   return result;
 }
 
+// Native-private worker channels are not Darwin file descriptors. Guard the
+// actual allocated endpoints only: ordinary guest fds >=2000 remain valid.
+// This is API hygiene, NOT a malicious-native-guest/hardware security boundary.
+bool native_endpoint_call(int n) {
+  switch (n) {
+    case B_read: case B_read_nocancel: case B_write: case B_write_nocancel:
+    case B_pread: case B_pread_nocancel: case B_pwrite: case B_pwrite_nocancel:
+    case B_preadv: case B_preadv_nocancel: case B_pwritev: case B_pwritev_nocancel:
+    case B_readv: case B_readv_nocancel: case B_writev: case B_writev_nocancel:
+    case B_guarded_write_np: case B_guarded_pwrite_np: case B_guarded_writev_np:
+    case B_close: case B_close_nocancel: case B_guarded_close_np:
+    case B_lseek: case B_change_fdguard_np: case B_dup: case B_dup2: case B_dup3:
+    case B_fcntl: case B_fcntl_nocancel: case B_ioctl:
+    case B_fstat64: case B_fstat64_extended: case B_getdirentries64:
+    case B_fileport_makeport: case B_ffsctl:
+    case B_fchmod: case B_fchmod_extended: case B_fchown: case B_fchflags:
+    case B_futimes: case B_ftruncate: case B_fsync: case B_fsync_nocancel:
+    case B_fchdir: case B___pthread_fchdir: case B_fstatfs64: case B_fpathconf:
+    case B_fgetattrlist: case B_fsetattrlist: case B_fgetxattr: case B_fsetxattr:
+    case B_fremovexattr: case B_flistxattr: case B_flock: case B_fclonefileat:
+    case B_getattrlistbulk: case B_sem_close: case B_sem_wait: case B_sem_wait_nocancel:
+    case B_sem_trywait: case B_sem_post:
+    case B_openat: case B_openat_nocancel: case B_openat_dprotected_np:
+    case B_fstatat64: case B_faccessat: case B_readlinkat: case B_fchmodat: case B_fchownat:
+
+    case B_sendto: case B_sendto_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
+    case B_recvfrom: case B_recvfrom_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
+    case B_bind: case B_connect: case B_connect_nocancel: case B_connectx:
+    case B_getsockname: case B_getpeername: case B_getsockopt: case B_setsockopt:
+    case B_listen: case B_accept: case B_accept_nocancel: case B_shutdown:
+      return true;
+    default: return false;
+  }
+}
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
+  if (native_endpoint_call(n) && fileport::is_native_endpoint(static_cast<int>(a[0])))
+    return Sys::fail(d::EBADF_);
+  if (n == B_mmap && fileport::is_native_endpoint(static_cast<int>(a[4])))
+    return Sys::fail(d::EBADF_);
+  if (n == B_sendfile && (fileport::is_native_endpoint(static_cast<int>(a[0])) ||
+                         fileport::is_native_endpoint(static_cast<int>(a[1]))))
+    return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {

@@ -195,7 +195,7 @@ type regNode struct {
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
 var fills = map[string][]byte{
-	"serial-number":           []byte("F2LXJ0NN0D27\x00"),
+	"serial-number":           []byte(defaultSerialNumber + "\x00"),
 	"mlb-serial-number":       []byte("C07D27000000000AB\x00"),
 	"region-info":             []byte("CH/A\x00"),
 	"model-number":            []byte("MPUX3\x00"),
@@ -257,7 +257,7 @@ var watchAdded = map[string][]kv{
 // chip on board 4): what iBoot would fill in of its own, and a panel at @2x. Its fuse state
 // is the phone's, for the phone's reason: it has SpringBoard, and an activation to be past.
 var padFills = map[string][]byte{
-	"serial-number":           []byte("F2LXJ0NN0J31\x00"),
+	"serial-number":           []byte(defaultSerialNumber + "\x00"),
 	"mlb-serial-number":       []byte("C07J31000000000AB\x00"),
 	"region-info":             []byte("LL/A\x00"),
 	"model-number":            []byte("MK7M3\x00"),
@@ -536,7 +536,7 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(defaultSerialNumber)},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
@@ -776,7 +776,11 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	} else {
 		reg = buildRegistry(dt, camera)
 	}
-	return os.WriteFile(out, serializeRegistry(nodeValue(reg)), 0o644)
+	v := nodeValue(reg)
+	if err := applyRegistrySerial(v, defaultSerialNumber); err != nil {
+		return err
+	}
+	return os.WriteFile(out, serializeRegistry(v), 0o644)
 }
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
@@ -821,6 +825,10 @@ const (
 // battery service in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
+	serial, err := readSerialConfig(dir)
+	if err != nil {
+		return false, err
+	}
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
@@ -830,12 +838,12 @@ func refreshRegistry(root, tree string) (bool, error) {
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
 		if regOK && string(stamp) == stampFor(dt) {
-			return false, nil
+			return refreshSerialOverride(dir, serial)
 		}
 		return true, writeRegistry(dir, dt, nil)
 	}
 	if regOK && err == nil && string(stamp) == registryVersion {
-		return false, nil
+		return refreshSerialOverride(dir, serial)
 	}
 	if tree != "" {
 		return true, installRegistry(root, tree)
@@ -857,11 +865,14 @@ func refreshRegistry(root, tree string) (bool, error) {
 // installRegistry makes the root's registry from the device tree, and keeps the tree and
 // the version beside it.
 func installRegistry(root, tree string) error {
+	dir := filepath.Join(root, registryDir)
+	if _, err := readSerialConfig(dir); err != nil {
+		return err
+	}
 	dt, raw, err := readDeviceTree(tree)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(root, registryDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -869,6 +880,23 @@ func installRegistry(root, tree string) error {
 }
 
 func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
+	serial, err := readSerialConfig(dir)
+	if err != nil {
+		return err
+	}
+	if serial == "" {
+		serial = defaultSerialNumber
+	}
+	var reg *regNode
+	if isMacTree(dt) {
+		reg = buildMacRegistry(dt)
+	} else {
+		reg = buildRegistry(dt, false)
+	}
+	v := nodeValue(reg)
+	if err := applyRegistrySerial(v, serial); err != nil {
+		return err
+	}
 	if keepTree != nil {
 		if err := writeFileAtomic(filepath.Join(dir, registryTree), keepTree); err != nil {
 			return err
@@ -877,16 +905,19 @@ func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
-	var reg *regNode
-	if isMacTree(dt) {
-		reg = buildMacRegistry(dt)
-	} else {
-		reg = buildRegistry(dt, false)
-	}
-	return writeRegistryAndStamp(dir, nodeValue(reg), stampFor(dt))
+	return writeRegistryAndStamp(dir, v, stampFor(dt))
 }
 
 func writeRegistryAndStamp(dir string, v value, stamp string) error {
+	serial, err := readSerialConfig(dir)
+	if err != nil {
+		return err
+	}
+	if serial != "" {
+		if err := applyRegistrySerial(v, serial); err != nil {
+			return err
+		}
+	}
 	if err := writeFileAtomic(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
 		return err
 	}
@@ -932,7 +963,28 @@ func registryCmd(args []string) error {
 	fl := flag.NewFlagSet("registry", flag.ExitOnError)
 	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
 	camera := fl.Bool("camera", false, "include the experimental D27 camera and preview scaler in an output registry")
+	serial := fl.String("serial", "", "set a local virtual serial on an existing root (8-32 uppercase letters/digits)")
+	serialDefault := fl.Bool("serial-default", false, "set the explicit synthetic serial "+defaultSerialNumber+" on an existing root")
 	fl.Parse(args)
+	serialSet := false
+	fl.Visit(func(f *flag.Flag) {
+		if f.Name == "serial" {
+			serialSet = true
+		}
+	})
+	if serialSet || *serialDefault {
+		if *root == "" || *camera || fl.NArg() != 0 || (serialSet && *serialDefault) {
+			return fmt.Errorf("serial override requires -root DIR and exactly one of -serial VALUE or -serial-default; no tree/camera options")
+		}
+		if *serialDefault {
+			*serial = defaultSerialNumber
+		}
+		changed, err := setRegistrySerial(*root, *serial)
+		if err == nil {
+			fmt.Printf("registry: virtual serial %s (changed=%t)\n", *serial, changed)
+		}
+		return err
+	}
 	if *root != "" {
 		if *camera || fl.NArg() > 1 {
 			usage()
