@@ -32,6 +32,10 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
+// Startup-only, negative trap IDs; default off, <=8 IDs / <=4096 records per thread.
+// Handler-local C++ samples only. Assembly/direct-clock paths (notably -3/-4) can
+// bypass dispatch; absent samples are unknown, not zero handler cost or guest CPU.
+bool configure_perf_traps(const char* text);
 void dispatch(ucontext_t* uc);
 [[noreturn]] void guest_crashed(int sig);
 

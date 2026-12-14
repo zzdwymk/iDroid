@@ -1,0 +1,4 @@
+*.sh text eol=lf
+# Stored diff context/footer whitespace is not source-code whitespace.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+*.py text eol=lf

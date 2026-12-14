@@ -1801,6 +1801,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        InputTrace.focus(hasFocus);
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
@@ -1853,6 +1859,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
+                InputTrace.touch(e.getPointerCount());
                 int i = e.getActionIndex();
                 if (!mac && isStylus(e, i)) {
                     int pid = e.getPointerId(i);

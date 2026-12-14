@@ -597,6 +597,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        InputTrace.resumed(new java.io.File(Kernel.home(this), "input-trace").isFile());
         resumed = true;
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
@@ -613,6 +614,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        InputTrace.paused();
         resumed = false;
         returnKey.cancel();
         View decor = getWindow().peekDecorView();

@@ -1,0 +1,600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zzdwymk <zzdwymk@gmail.com>
+Date: Tue, 15 Dec 2026 01:36:23 +0800
+Subject: [PATCH] Write small pipeline cache growth at a quiet deadline
+
+Derived from the authored iDroid 20-second cache-delay patch carried
+by perf-v06-history (patch commit c3c477726934a36e9e1c0339347c1c642bc2e930).
+No firmware, guest shader or external source was copied for this change.
+
+Keep the quarter-growth rule, but schedule a dirty-only look at 20 seconds
+even after the first quiet look consumed grown. Respect active creation
+and its quiet period instead of spinning at an expired deadline.
+
+Clear the captured dirty mark while creations are still excluded, before
+writing off their path. A creation ending during I/O keeps its own mark.
+Only a successful write advances written_at; failed I/O and bound skips
+keep dirty and retry after one second, including before the 20-second
+deadline and at the same skipped size. Preserve teardown skip suppression.
+Use the same snapshot protocol at the reaper end. The delay is a quiet
+write policy, not a hard crash-loss bound under continuous creation or I/O
+failure. Timed writes invalidate the former lifetime six-times-data bound.
+
+Add seven offline regressions calling the production cache helpers,
+including real filesystem write failure/recovery and snapshot lock order.
+They require no Vulkan instance, GPU, firmware or device.
+
+Verified with the installed nightly-2026-11-03 and cached dependencies:
+- cargo test --offline -p metal2vulkan-runtime --lib cache:
+  33 passed, 2 ignored (the existing child-process helper tests).
+- cargo check --offline -p metal2vulkan-runtime --all-features.
+- Targeted rustfmt --check and git diff --check.
+
+Full cargo fmt --all --check reports pre-existing formatting outside the
+cache scope. Clippy is blocked by eight pre-existing indexing_slicing
+denials in translator spirv/requirements/own_pixel.rs; no unrelated source
+was changed and no full-runtime/GPU validation is claimed.
+
+Upstream-Status: Pending
+Signed-off-by: zzdwymk <zzdwymk@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 178 ++++++++++---
+ .../tests/cache_write/regressions.rs          | 249 ++++++++++++++++++
+ 2 files changed, 393 insertions(+), 34 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/tests/cache_write/regressions.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..d207f22592a8874e1b8a0a77359a52d7a0a8636e 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,22 +21,23 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives grew by at
+-//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
+-//! new writes nothing. The reaper's end,
++//! creation: at most once a quiet period, where the size the driver gives grew by at least a
++//! quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, or a dirty cache is past
++//! [`WRITE_MAX_DELAY_NANOS`] since that write and grew at all. A look below the quarter schedules
++//! another at the delay's end even where no further creation ends. A run that makes nothing new
++//! writes nothing. Failed writes keep the cache dirty and retry after [`WRITE_RETRY_NANOS`].
++//! The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+ //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+ //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+-//! So the data of a device's writes over its life comes to at most six times the data it leaves,
+-//! where the cache stays within its bound: the looks' to at most five times the last one's (each
+-//! write at most four fifths of the next), and the last write's to what it leaves. A crash between
+-//! writes loses the pipelines made since the last. After a look that wrote nothing, those are less
+-//! than a quarter of the last write's size, under a fifth of the cache; a kill during a burst of
+-//! creation, before the quiet period ends and a look writes, loses everything made since the last
+-//! write, which can be more. A host that is killed rather than quiesced (an Android app's, ended
+-//! by the system or by force-stop) keeps what its last write holds. No guest call waits for a
+-//! write.
++//! The quarter-growth writes total at most five times the last one's data (each at most four
++//! fifths of the next); the delay adds at most one successful write per 20 seconds, and the end
++//! one more. A crash between writes loses the pipelines made since the last. The delay is not a
++//! hard bound on that loss: continuous creation can postpone a quiet look, a driver read or disk
++//! write can fail, and the reaper can be delayed. A host that is killed rather than quiesced (an
++//! Android app's, ended by the system or by force-stop) keeps what its last successful write holds.
++//! No guest call waits for a write.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
+@@ -177,6 +178,11 @@ const QUIET_NANOS: u64 = 20_000_000;
+ /// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
+ /// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
+ const WRITE_GROWTH_QUARTERS: u64 = 1;
++/// When a quiet look also writes a dirty cache that grew below the quarter, in nanoseconds since
++/// the last successful write. Continuous creation and failed reads or writes can delay it.
++const WRITE_MAX_DELAY_NANOS: u64 = 20_000_000_000;
++/// A failed read or write's retry wait: do not spin on an expired write deadline or failed I/O.
++const WRITE_RETRY_NANOS: u64 = 1_000_000_000;
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1073,6 +1079,13 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    /// Set by a creation's end, cleared while creations are excluded once its data is captured,
++    /// or a size read shows no growth. A failed write sets it again.
++    dirty: AtomicBool,
++    /// The last successful blob write in nanoseconds of [`host_time`]; zero before the first.
++    written_at: AtomicU64,
++    /// A failed look or write's earliest retry time; zero after a successful write or no growth.
++    retry_at: AtomicU64,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1302,11 +1315,7 @@ impl Drop for Creation<'_> {
+         let caches = &self.core.caches;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         caches.sharing.fetch_sub(1, SeqCst);
+-        caches.created.fetch_max(host_time(), Relaxed);
+-        caches.creating.fetch_sub(1, SeqCst);
+-        // The first creation since the reaper's last look tells it to look again once creation
+-        // is quiet.
+-        if !caches.grown.swap(true, SeqCst) {
++        if caches.creation_ended(host_time()) {
+             self.core.reaper.poke();
+         }
+     }
+@@ -1395,6 +1404,9 @@ impl Caches {
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            dirty: AtomicBool::new(false),
++            written_at: AtomicU64::new(0),
++            retry_at: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1732,18 +1744,82 @@ impl Caches {
+         unsafe { self.reap(device) };
+     }
+ 
++    /// A creation's end, still holding [`Caches::creations`] shared. True where this is the first
++    /// since the last look and the reaper must be told to look again once creation is quiet.
++    fn creation_ended(&self, now: u64) -> bool {
++        self.created.fetch_max(now, Relaxed);
++        self.dirty.store(true, SeqCst);
++        self.creating.fetch_sub(1, SeqCst);
++        !self.grown.swap(true, SeqCst)
++    }
++
+     /// When the reaper is to look at the cache ([`Caches::look`]), at `now` in nanoseconds of
+-    /// [`host_time`]: none where no creation ended since its last look; else once creation has
+-    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
++    /// [`host_time`]: once creation is quiet for a new creation's look, or at the write deadline
++    /// for a dirty cache below the quarter. Both respect creation's quiet period and retry waits.
++    /// None where neither needs a look. A running creation always leaves a nonzero wait.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+-        if !self.grown.load(SeqCst) {
++        let grown = self.grown.load(SeqCst);
++        let dirty = self.dirty.load(SeqCst) && self.blob_to_write().is_some();
++        if !grown && !dirty {
+             return None;
+         }
++        let retry_at = self.retry_at.load(SeqCst);
++        let retry_in = retry_at.saturating_sub(now);
+         if self.creating.load(SeqCst) > 0 {
+-            return Some(Duration::from_nanos(QUIET_NANOS));
++            return Some(Duration::from_nanos(QUIET_NANOS.max(retry_in)));
+         }
+         let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
+-        Some(Duration::from_nanos(quiet.saturating_sub(now)))
++        let wait = quiet.saturating_sub(now).max(retry_in);
++        let wait = if grown || retry_at != 0 {
++            wait
++        } else {
++            wait.max(self.write_in(now))
++        };
++        Some(Duration::from_nanos(wait))
++    }
++
++    /// The write deadline's remaining time, independent of whether another creation ends.
++    fn write_in(&self, now: u64) -> u64 {
++        WRITE_MAX_DELAY_NANOS.saturating_sub(now.saturating_sub(self.written_at.load(SeqCst)))
++    }
++
++    /// Whether a size read warrants a snapshot. A failed oversized write kept `written` to avoid
++    /// duplicate teardown skips, but remains dirty and must be retried even at that same size.
++    fn write_needed(&self, size: u64, written: u64, now: u64) -> bool {
++        let dirty = self.dirty.load(SeqCst);
++        let retry_at = self.retry_at.load(SeqCst);
++        let retry = retry_at != 0;
++        let due = dirty && (self.write_in(now) == 0 || (retry && now >= retry_at));
++        (size > written
++            && (size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS) || due))
++            || (due && retry)
++    }
++
++    /// Leave a nonzero wait after a failed read, lock attempt or write.
++    fn retry_write(&self) {
++        self.retry_at
++            .store(host_time().saturating_add(WRITE_RETRY_NANOS), SeqCst);
++    }
++
++    /// A captured snapshot still excluding creations. Clear only its dirty mark before releasing
++    /// the lock: a creation that ends during the write must keep its own mark. A failed write
++    /// restores the snapshot's mark as well, without pretending its data reached disk.
++    fn write_snapshot(
++        &self,
++        alone: RwLockWriteGuard<'_, ()>,
++        write: impl FnOnce() -> bool,
++    ) -> bool {
++        self.dirty.store(false, SeqCst);
++        drop(alone);
++        if write() {
++            self.written_at.store(host_time(), SeqCst);
++            self.retry_at.store(0, SeqCst);
++            true
++        } else {
++            self.dirty.store(true, SeqCst);
++            self.retry_write();
++            false
++        }
+     }
+ 
+     /// [`Caches::creations`] held shared, for a creation: at once where no look holds it, else
+@@ -1773,7 +1849,8 @@ impl Caches {
+ 
+     /// On the reaper, creation quiet: where no creation began since, holds [`Caches::creations`]
+     /// exclusive while it reads the cache's size, and past the bound starts a fresh cache, else
+-    /// reads its data where it grew by [`WRITE_GROWTH_QUARTERS`] since the last write; then lets
++    /// reads its data where it grew by [`WRITE_GROWTH_QUARTERS`] since the last write, or a dirty
++    /// cache grew at all and is past [`WRITE_MAX_DELAY_NANOS`]; then lets
+     /// creations go on, writes the blob, and destroys each replaced cache no creation holds. Where
+     /// a creation began since creation was quiet, the look is skipped and counted
+     /// (`Metrics::pipeline_cache_looks_skipped`), and the reaper looks again once creation is quiet
+@@ -1787,6 +1864,9 @@ impl Caches {
+         self.look_hold.pass();
+         let Some(alone) = self.alone() else {
+             counters.pipeline_cache_look_skipped();
++            if self.dirty.load(SeqCst) {
++                self.retry_write();
++            }
+             return;
+         };
+         self.grown.store(false, SeqCst);
+@@ -1796,9 +1876,16 @@ impl Caches {
+         let write = unsafe { self.look_alone(device, counters) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(false);
+-        drop(alone);
+         if let Some((path, data, size)) = write {
+-            self.write(path, &data, size, counters);
++            self.write_snapshot(alone, || self.write(path, &data, size, counters));
++        } else {
++            if self.dirty.load(SeqCst)
++                && self.blob_to_write().is_some()
++                && self.write_in(host_time()) == 0
++            {
++                self.retry_write();
++            }
++            drop(alone);
+         }
+         // SAFETY: the caller's contract.
+         unsafe { self.reap(device) };
+@@ -1840,16 +1927,32 @@ impl Caches {
+             return None;
+         }
+         let written = lock(&self.pipelines).written;
++        // Zero may be a failed driver query: do not mistake it for no growth or write an
++        // unmeasured snapshot. A writable blob always has at least its pipeline cache header.
++        if size == 0 {
++            if self.dirty.load(SeqCst) {
++                self.retry_write();
++            }
++            return None;
++        }
++        if size == written && self.retry_at.load(SeqCst) == 0 {
++            self.dirty.store(false, SeqCst);
++        }
+         let path = self
+             .blob_to_write()
+-            .filter(|_| {
+-                size > written
+-                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
+-            })?;
++            .filter(|_| self.write_needed(size, written, host_time()))?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+-        let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
++        let data = match unsafe { device.get_pipeline_cache_data(current.0) } {
++            Ok(data) => data,
++            Err(_) => {
++                if self.dirty.load(SeqCst) {
++                    self.retry_write();
++                }
++                return None;
++            }
++        };
+         Some((path, data, size))
+     }
+ 
+@@ -1881,20 +1984,24 @@ impl Caches {
+     /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
+     /// kept as the last written, so a later write of the same data (the drop's after the reaper's
+     /// last write) is neither read nor counted again.
+-    fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) {
++    /// True only where the data reached the blob: a skipped or failed write is not success.
++    fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) -> bool {
+         let len = data.len() as u64;
+         if len > self.bound.load(Relaxed) {
+             counters.count(Metric::PipelineCacheWritesSkipped);
+             lock(&self.pipelines).written = size;
+-            return;
++            return false;
+         }
+         if write_whole(path, &[&frame(data), data]).is_ok() {
+             counters.cache_written(24 + len);
+             lock(&self.pipelines).written = size;
++            self.written_at.store(host_time(), SeqCst);
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes
+                 .fetch_add(1, std::sync::atomic::Ordering::Release);
++            return true;
+         }
++        false
+     }
+ 
+     /// At the device's teardown, once nothing writes to the store: waits for its removal thread.
+@@ -1957,9 +2064,8 @@ impl Caches {
+         counters.read_cache_data();
+         // SAFETY: as above.
+         let data = unsafe { device.get_pipeline_cache_data(current.0) };
+-        drop(alone);
+         if let Ok(data) = data {
+-            self.write(path, &data, size, counters);
++            self.write_snapshot(alone, || self.write(path, &data, size, counters));
+         }
+     }
+ 
+@@ -2004,3 +2110,7 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
+         unsafe { device.destroy_pipeline_cache(cache.0, None) };
+     }
+ }
++
++#[cfg(test)]
++#[path = "../tests/cache_write/regressions.rs"]
++mod write_tests;
+diff --git a/crates/metal2vulkan-runtime/tests/cache_write/regressions.rs b/crates/metal2vulkan-runtime/tests/cache_write/regressions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..44c363b61f505ebf5a2610c6f5ffb9da3d5d1a9d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/tests/cache_write/regressions.rs
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Cache write scheduling and snapshot regressions, using production helpers without Vulkan.
++
++use super::*;
++
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new(name: &str) -> Self {
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        let path = std::env::temp_dir().join(format!(
++            "m2v-cache-write-{name}-{}-{}",
++            std::process::id(),
++            NEXT.fetch_add(1, Relaxed)
++        ));
++        fs::create_dir(&path).expect("a private directory");
++        Scratch(path)
++    }
++
++    fn caches(&self, counters: &Counters) -> Caches {
++        let caches = Caches::new(Some(&self.0), DEFAULT_CAP, counters);
++        caches
++            .blob
++            .set(self.0.join("pipelines-test"))
++            .expect("the blob path");
++        caches
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        fs::remove_dir_all(&self.0).expect("remove the private directory");
++    }
++}
++
++fn ended(caches: &Caches, now: u64) {
++    caches.creating.fetch_add(1, SeqCst);
++    let shared = caches.share(&Counters::new());
++    caches.creation_ended(now);
++    drop(shared);
++}
++
++#[test]
++fn dirty_only_schedules_the_deadline_without_another_creation() {
++    let scratch = Scratch::new("deadline");
++    let caches = scratch.caches(&Counters::new());
++    let written = 10_000_000_000;
++    let created = written + 1_000_000_000;
++    caches.written_at.store(written, SeqCst);
++    ended(&caches, created);
++    caches.grown.store(false, SeqCst); // The first quiet look found less than a quarter.
++    assert_eq!(
++        caches.look_in(created + QUIET_NANOS),
++        Some(Duration::from_nanos(
++            WRITE_MAX_DELAY_NANOS - 1_000_000_000 - QUIET_NANOS
++        ))
++    );
++    assert!(!caches.write_needed(110, 100, written + WRITE_MAX_DELAY_NANOS - 1));
++    assert_eq!(
++        caches.look_in(written + WRITE_MAX_DELAY_NANOS - 1),
++        Some(Duration::from_nanos(1))
++    );
++    assert_eq!(
++        caches.look_in(written + WRITE_MAX_DELAY_NANOS),
++        Some(Duration::ZERO)
++    );
++    assert!(caches.write_needed(110, 100, written + WRITE_MAX_DELAY_NANOS));
++    assert!(!caches.write_needed(100, 100, written + WRITE_MAX_DELAY_NANOS));
++}
++
++#[test]
++fn an_expired_deadline_still_waits_for_creating_and_quiet() {
++    let scratch = Scratch::new("quiet");
++    let caches = scratch.caches(&Counters::new());
++    let due = WRITE_MAX_DELAY_NANOS;
++    ended(&caches, due);
++    for grown in [false, true] {
++        caches.grown.store(grown, SeqCst);
++        assert_eq!(caches.look_in(due), Some(Duration::from_nanos(QUIET_NANOS)));
++        assert_eq!(
++            caches.look_in(due + QUIET_NANOS - 1),
++            Some(Duration::from_nanos(1))
++        );
++        caches.creating.store(1, SeqCst);
++        assert_eq!(
++            caches.look_in(due + QUIET_NANOS),
++            Some(Duration::from_nanos(QUIET_NANOS))
++        );
++        caches.creating.store(0, SeqCst);
++        assert_eq!(caches.look_in(due + QUIET_NANOS), Some(Duration::ZERO));
++    }
++}
++
++#[test]
++fn a_creation_ending_during_a_snapshot_write_keeps_its_dirty_mark() {
++    let scratch = Scratch::new("new-creation");
++    let counters = Counters::new();
++    let caches = scratch.caches(&counters);
++    ended(&caches, host_time());
++    caches.grown.store(false, SeqCst);
++    let alone = caches.alone().expect("the exclusive snapshot lock");
++    let data = [7; 110];
++    assert!(caches.write_snapshot(alone, || {
++        assert!(
++            !caches.dirty.load(SeqCst),
++            "only the snapshot dirty mark cleared"
++        );
++        // The same share and end helpers Creation uses. Taking the shared lock here also proves
++        // the production snapshot helper released its exclusive lock before I/O.
++        ended(&caches, host_time());
++        caches.write(caches.blob.get().expect("the path"), &data, 110, &counters)
++    }));
++    assert!(
++        caches.dirty.load(SeqCst),
++        "the new creation dirty mark survives success"
++    );
++    assert!(
++        caches.grown.load(SeqCst),
++        "the new creation still asks for a quiet look"
++    );
++    assert_ne!(caches.written_at.load(SeqCst), 0);
++    assert_eq!(caches.retry_at.load(SeqCst), 0);
++    assert_eq!(lock(&caches.pipelines).written, 110);
++    let bytes = fs::read(caches.blob.get().expect("the path")).expect("the snapshot blob");
++    assert_eq!(unframe(&bytes), Some(&data[..]));
++}
++
++#[test]
++fn a_failed_write_keeps_dirty_and_write_time_then_retries_without_spinning() {
++    let scratch = Scratch::new("failure");
++    let counters = Counters::new();
++    let caches = scratch.caches(&counters);
++    let path = scratch.0.join("not-yet-present").join("blob");
++    let data = [9; 110];
++    caches.written_at.store(1, SeqCst);
++    lock(&caches.pipelines).written = 100;
++    ended(&caches, host_time().saturating_sub(QUIET_NANOS));
++    caches.grown.store(false, SeqCst);
++    assert!(
++        !caches.write_snapshot(caches.alone().expect("the lock"), || {
++            caches.write(&path, &data, 110, &counters)
++        })
++    );
++    assert!(caches.dirty.load(SeqCst));
++    assert_eq!(
++        caches.written_at.load(SeqCst),
++        1,
++        "failure is not a successful write"
++    );
++    assert_eq!(
++        lock(&caches.pipelines).written,
++        100,
++        "failed I/O wrote no data"
++    );
++    let retry = caches.retry_at.load(SeqCst);
++    assert_eq!(caches.look_in(retry - 1), Some(Duration::from_nanos(1)));
++    assert_eq!(caches.look_in(retry), Some(Duration::ZERO));
++    assert!(caches.write_needed(110, 100, retry));
++    fs::create_dir(path.parent().expect("the parent")).expect("allow the retry");
++    assert!(
++        caches.write_snapshot(caches.alone().expect("the lock"), || {
++            caches.write(&path, &data, 110, &counters)
++        })
++    );
++    assert!(!caches.dirty.load(SeqCst));
++    assert_eq!(caches.retry_at.load(SeqCst), 0);
++    assert!(caches.written_at.load(SeqCst) > 1);
++    assert_eq!(caches.look_in(host_time()), None);
++    let bytes = fs::read(&path).expect("the retry blob");
++    assert_eq!(unframe(&bytes), Some(&data[..]));
++}
++
++#[test]
++fn an_oversized_snapshot_skip_is_not_success_and_can_retry_the_same_size() {
++    let scratch = Scratch::new("bound");
++    let counters = Counters::new();
++    let caches = scratch.caches(&counters);
++    let data = [3; 110];
++    caches.bound.store(100, Relaxed);
++    caches.written_at.store(1, SeqCst);
++    ended(&caches, host_time().saturating_sub(QUIET_NANOS));
++    caches.grown.store(false, SeqCst);
++    assert!(
++        !caches.write_snapshot(caches.alone().expect("the lock"), || {
++            caches.write(caches.blob.get().expect("the path"), &data, 110, &counters)
++        })
++    );
++    assert_eq!(caches.written_at.load(SeqCst), 1);
++    assert!(caches.dirty.load(SeqCst));
++    assert!(!caches.blob.get().expect("the path").exists());
++    assert_eq!(
++        lock(&caches.pipelines).written,
++        110,
++        "retain duplicate teardown skip suppression"
++    );
++    let retry = caches.retry_at.load(SeqCst);
++    assert_eq!(caches.look_in(retry - 1), Some(Duration::from_nanos(1)));
++    assert!(
++        caches.write_needed(110, 110, retry),
++        "the skipped size is still retryable"
++    );
++}
++
++#[test]
++fn the_quarter_rule_and_clean_or_unwritable_caches_keep_their_old_behavior() {
++    let scratch = Scratch::new("unchanged");
++    let caches = scratch.caches(&Counters::new());
++    assert_eq!(caches.look_in(WRITE_MAX_DELAY_NANOS), None);
++    caches.written_at.store(WRITE_MAX_DELAY_NANOS, SeqCst);
++    ended(&caches, WRITE_MAX_DELAY_NANOS);
++    assert!(caches.write_needed(125, 100, WRITE_MAX_DELAY_NANOS));
++    assert!(!caches.write_needed(124, 100, WRITE_MAX_DELAY_NANOS));
++    let no_dir = Caches::new(None, DEFAULT_CAP, &Counters::new());
++    ended(&no_dir, 1);
++    no_dir.grown.store(false, SeqCst);
++    assert_eq!(no_dir.look_in(WRITE_MAX_DELAY_NANOS), None);
++}
++
++#[test]
++fn a_failed_quarter_write_retries_before_the_twenty_second_deadline() {
++    let scratch = Scratch::new("early-failure");
++    let counters = Counters::new();
++    let caches = scratch.caches(&counters);
++    let written = host_time();
++    caches.written_at.store(written, SeqCst);
++    lock(&caches.pipelines).written = 100;
++    ended(&caches, written);
++    caches.grown.store(false, SeqCst);
++    let path = scratch.0.join("missing").join("blob");
++    assert!(
++        !caches.write_snapshot(caches.alone().expect("the lock"), || {
++            caches.write(&path, &[1; 125], 125, &counters)
++        })
++    );
++    let retry = caches.retry_at.load(SeqCst);
++    assert!(retry < written + WRITE_MAX_DELAY_NANOS);
++    assert_eq!(caches.look_in(retry - 1), Some(Duration::from_nanos(1)));
++    assert_eq!(caches.look_in(retry), Some(Duration::ZERO));
++    assert!(caches.write_needed(125, 100, retry));
++    assert!(
++        caches.write_needed(125, 125, retry),
++        "same-size failure retries before 20 seconds"
++    );
++    assert!(
++        caches.write_needed(110, 100, retry),
++        "retry survives a below-quarter size"
++    );
++    assert_eq!(caches.written_at.load(SeqCst), written);
++}
