@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Sync upstream main
+
+# Scheduled workflows must live on the default branch. Only the mirror ref is
+# updated; main and all other personal branches are never synchronization targets.
+on:
+  schedule:
+    # Every five minutes, offset from the busy start of each hour (UTC).
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'zzdwymk/iDroid' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No checkout or upstream code execution is needed. Forks share Git objects.
+      - name: Mirror tiann/iDroid main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          readonly source_ref='repos/tiann/iDroid/git/ref/heads/main'
+          readonly target_ref="repos/${GITHUB_REPOSITORY}/git/ref/heads/upstream/main"
+          readonly update_ref="repos/${GITHUB_REPOSITORY}/git/refs/heads/upstream/main"
+          readonly sync_api="repos/${GITHUB_REPOSITORY}/merge-upstream"
+
+          for attempt in 1 2 3; do
+            source_sha="$(gh api "$source_ref" --jq '.object.sha')"
+            [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+
+            # GitHub's native fork-sync endpoint needs only Contents: write and
+            # syncs this fork branch from the upstream default main branch.
+            native_synced=false
+            if gh api --method POST "$sync_api" -f branch=upstream/main >/dev/null; then
+              native_synced=true
+            else
+              echo 'Native fork sync failed; trying an exact reference update.'
+            fi
+
+            target_sha="$(gh api "$target_ref" --jq '.object.sha')"
+            if [[ "$native_synced" == false || "$target_sha" != "$source_sha" ]]; then
+              # This branch is a pure mirror, so upstream history rewrites are
+              # mirrored too. Never put personal changes on upstream/main.
+              gh api --method PATCH "$update_ref" \
+                -f "sha=$source_sha" -F force=true >/dev/null
+            fi
+
+            target_sha="$(gh api "$target_ref" --jq '.object.sha')"
+            latest_sha="$(gh api "$source_ref" --jq '.object.sha')"
+            if [[ "$target_sha" == "$latest_sha" ]]; then
+              {
+                echo '### Upstream synchronization'
+                echo
+                echo "upstream/main matches tiann/iDroid main at \`$target_sha\`."
+                echo 'The personal main branch was not a synchronization target.'
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Synchronized upstream/main to $target_sha"
+              exit 0
+            fi
+            echo "Upstream changed during attempt $attempt; retrying."
+          done
+
+          echo '::error::Could not verify the mirror against the latest upstream commit.'
+          exit 1
