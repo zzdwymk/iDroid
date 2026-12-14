@@ -24,16 +24,19 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
+#include "dns_reply.h"
+#include "dns_start.h"
+
 extern xpc_connection_t mach_listener(const char*, dispatch_queue_t, uint64_t)
     __asm__("_xpc_connection_create_mach_service");
 
 static void answer(xpc_connection_t peer, xpc_object_t request);
 static int serve_queries(void);
+static void start_queries(void);
 static void publish_service(void);
 
 int main(void) {
-  // en0's service names this daemon's server, so only once the server is there.
-  if (serve_queries()) publish_service();
+  start_queries();
   xpc_connection_t listener = mach_listener("com.apple.dnssd.service", NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
@@ -48,12 +51,12 @@ int main(void) {
   dispatch_main();
 }
 
-static void add_record(xpc_object_t results, const char* name, int type, const void* addr) {
+static void add_record(xpc_object_t results, const char* name, int type, const void* addr, int error) {
   xpc_object_t rr = xpc_dictionary_create(NULL, NULL, 0);
   xpc_dictionary_set_uint64(rr, "flags", 2);
   xpc_dictionary_set_uint64(rr, "rclass", 1);
   xpc_dictionary_set_uint64(rr, "interface_index", 0);
-  xpc_dictionary_set_int64(rr, "error", addr ? 0 : -65554);
+  xpc_dictionary_set_int64(rr, "error", addr ? 0 : error);
   xpc_dictionary_set_data(rr, "rdata", addr ? addr : "", addr ? 4 : 0);
   xpc_dictionary_set_uint64(rr, "rtype", type);
   xpc_dictionary_set_string(rr, "rname", name);
@@ -96,13 +99,14 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     uint32_t addresses[16] = {0};
     size_t len = sizeof addresses;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) || len < 4)
-      len = 0;
+    int error = sysctlbyname("net.idroid.resolve4", addresses, &len, (void*)q.host, q.host_len) ? errno : 0;
+    if (!error && (len > sizeof addresses || len % 4)) error = EIO;
+    if (error) len = 0;
     xpc_object_t results = xpc_array_create(NULL, 0);
-    if (q.want_svcb) add_record(results, q.name, 65, NULL);
-    add_record(results, q.name, 28, NULL);
-    if (!len) add_record(results, q.name, 1, NULL);
-    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i]);
+    if (q.want_svcb) add_record(results, q.name, 65, NULL, idroid_dns_sd_error(0));
+    add_record(results, q.name, 28, NULL, idroid_dns_sd_error(0));
+    if (!len) add_record(results, q.name, 1, NULL, idroid_dns_sd_error(error));
+    for (size_t i = 0; i < len / 4; ++i) add_record(results, q.name, 1, &addresses[i], 0);
     xpc_object_t event = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(event, "id", q.req_id);
     xpc_dictionary_set_value(event, "results", results);
@@ -116,8 +120,6 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
 // DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A question is answered from
 // Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
 // The kernel keeps the port to iDroid (a local socket in the app's own directory).
-enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
-
 struct Query {
   int fd;
   struct sockaddr_storage from;
@@ -126,60 +128,33 @@ struct Query {
   uint8_t packet[kDnsMax + 1];  // distinguish an oversized datagram from an exact fit
 };
 
+static int resolve_query(const char* name, size_t size, uint32_t* addresses, size_t* bytes, void* context) {
+  (void)context;
+  return sysctlbyname("net.idroid.resolve4", addresses, bytes, (void*)name, size) ? errno : 0;
+}
+
 static void reply(struct Query* q) {
-  const uint8_t* p = q->packet;
   uint8_t out[kDnsMax];
-  // The question: one, its name in labels (never compressed in a question).
-  int rcode = 0, qend = 0, count = 0;
-  char name[256];  // as Android's resolver takes it: absolute, with its last dot
-  size_t at = kDnsHeader, name_len = 0;
-  if (q->len < kDnsHeader || (p[2] & 0x80)) return;  // not a query
-  if ((p[2] & 0x78) || p[4] || p[5] != 1) rcode = (p[2] & 0x78) ? 4 : 1;  // NOTIMP / FORMERR
-  while (!rcode && at < q->len && p[at]) {
-    size_t label = p[at++];
-    if (label > 63 || at + label > q->len || at + label - kDnsHeader > 254) {
-      rcode = 1;
-      break;
-    }
-    // Preserve label boundaries in the dotted C string and pass only bytes
-    // that Android's dnsproxyd command parser will leave alone.
-    for (size_t i = 0; i < label; ++i) {
-      uint8_t c = p[at + i];
-      if (c <= ' ' || c == '.' || c == '"' || c == '\\') { rcode = 1; break; }
-    }
-    if (rcode) break;
-    if (name_len) name[name_len++] = '.';
-    memcpy(name + name_len, p + at, label);
-    name_len += label;
-    at += label;
-  }
-  if (!rcode && at + 5 > q->len) rcode = 1;
-  if (!rcode && name_len) name[name_len++] = '.';  // the root label: no search domains
-  if (!rcode) qend = (int)(at + 5);
-  memcpy(out, p, rcode ? kDnsHeader : (size_t)qend);
-  out[2] = 0x80 | (p[2] & 0x79);  // a response, the query's opcode and RD
-  out[3] = 0x80 | rcode;          // RA
-  out[4] = 0;
-  out[5] = rcode ? 0 : 1;
-  memset(out + 6, 0, 6);
-  size_t len = rcode ? kDnsHeader : (size_t)qend;
-  uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
-  uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
-  if (!rcode && type == 1 && qclass == 1 && name_len) {
-    uint32_t addresses[16];
-    size_t size = sizeof addresses;
-    name[name_len] = 0;
-    if (sysctlbyname("net.idroid.resolve4", addresses, &size, name, name_len)) size = 0;
-    for (size_t i = 0; i < size / 4 && len + 16 <= sizeof out; ++i, ++count) {
-      // The name is the question's (a pointer to offset 12), class IN, a minute.
-      const uint8_t rr[12] = {0xc0, kDnsHeader, 0, 1, 0, 1, 0, 0, 0, kDnsTtl, 0, 4};
-      memcpy(out + len, rr, sizeof rr);
-      memcpy(out + len + sizeof rr, &addresses[i], 4);
-      len += 16;
-    }
-  }
-  out[7] = (uint8_t)count;
-  sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+  size_t len = idroid_dns_reply(q->packet, q->len, out, resolve_query, NULL);
+  if (len) sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+}
+
+// A failed bind must not leave libc DNS unavailable until the next boot. Keep
+// DNS-SD alive while a serial timer retries, and publish only after UDP listens.
+static void start_queries(void) {
+  __block int ready = 0;
+  if (idroid_dns_try_start(&ready, serve_queries, publish_service)) return;
+  dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.retry", NULL);
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+  dispatch_release(queue);
+  if (!timer) exit(1);  // the installed launchd job has KeepAlive
+  dispatch_source_set_event_handler(timer, ^{
+    if (idroid_dns_try_start(&ready, serve_queries, publish_service)) dispatch_source_cancel(timer);
+  });
+  dispatch_source_set_cancel_handler(timer, ^{ dispatch_release(timer); });
+  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                            3 * NSEC_PER_SEC, NSEC_PER_SEC);
+  dispatch_resume(timer);
 }
 
 // 1 where the server is listening.
@@ -198,8 +173,14 @@ static int serve_queries(void) {
     close(fd);
     return 0;
   }
-  dispatch_source_t source =
-      dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_queue_create("dev.idroid.dns.udp", NULL));
+  dispatch_queue_t queue = dispatch_queue_create("dev.idroid.dns.udp", NULL);
+  dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, queue);
+  dispatch_release(queue);
+  if (!source) {
+    fprintf(stderr, "idroid-dns: cannot watch UDP socket\n");
+    close(fd);
+    return 0;
+  }
   dispatch_source_set_event_handler(source, ^{
     for (;;) {
       struct Query* q = malloc(sizeof *q);
@@ -211,7 +192,9 @@ static int serve_queries(void) {
         int error = errno;
         free(q);
         if (n >= 0 || error == EINTR) continue;
-        return;
+        if (error == EAGAIN || error == EWOULDBLOCK) return;
+        fprintf(stderr, "idroid-dns: UDP receive failed: %s\n", strerror(error));
+        exit(1);  // let KeepAlive replace a broken server, not spin or stay deaf
       }
       q->len = (size_t)n;
       // Android's resolver blocks: each query on its own, as the DNS-SD requests are.

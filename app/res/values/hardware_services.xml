@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="hw_title">Connectivity and hardware</string>
+    <string name="hw_detail">Guest network checks, host location and Bluetooth, local virtual serial</string>
+    <string name="hw_scope">Android permission or an enabled host adapter does not mean that an iOS feature is connected.</string>
+    <string name="hw_network_scope">Run the existing guest check to distinguish Android connectivity from guest IPv4, DNS and HTTPS. This does not sign in to Apple or confirm App Store access.</string>
+    <string name="hw_location_title">Android location (upstream only)</string>
+    <string name="hw_location_toggle">Allow foreground location collection</string>
+    <string name="hw_location_off">Off. No location is collected.</string>
+    <string name="hw_location_on">Opted in with Android permission. Collection runs only while the main iOS panel is resumed, not in Settings, the background or picture-in-picture.</string>
+    <string name="hw_location_permission">Android location permission is missing. Turn the switch on to request permission explicitly.</string>
+    <string name="hw_location_pending">Waiting for Android permission. Collection remains off until permission is granted.</string>
+    <string name="hw_location_denied">Permission was not granted. Collection remains off; no automatic repeat prompt.</string>
+    <string name="hw_location_unavailable">Could not open the Android permission request. Collection remains off.</string>
+    <string name="hw_location_scope">This is an opt-in Android location collector and private host snapshot only. The iOS locationd / Maps consumer is not connected; Maps location is not fixed. Approximate permission is accepted. No background or mock location is requested.</string>
+    <string name="hw_location_android_settings">Open Android location settings</string>
+    <string name="hw_bluetooth_title">Android Bluetooth (host only)</string>
+    <string name="hw_bt_inactive">Not currently observing the Android adapter.</string>
+    <string name="hw_bt_permission">Android Bluetooth permission is required.</string>
+    <string name="hw_bt_absent">No Android Bluetooth adapter was found.</string>
+    <string name="hw_bt_off">Android adapter is off.</string>
+    <string name="hw_bt_turning_on">Android adapter is turning on; it is not yet on.</string>
+    <string name="hw_bt_on">Android adapter is on. iOS Bluetooth remains unconnected.</string>
+    <string name="hw_bt_turning_off">Android adapter is turning off.</string>
+    <string name="hw_bt_unknown">Android adapter state is unknown.</string>
+    <string name="hw_bt_permission_button">Request Android Bluetooth permission</string>
+    <string name="hw_bt_enable_button">Ask Android to enable Bluetooth</string>
+    <string name="hw_bt_scope">Only Android permission and adapter state are checked. No iOS Bluetooth HCI / bluetoothd transport is connected. These buttons never scan or pair devices, and never enable Bluetooth without the Android consent UI.</string>
+    <string name="hw_bt_request_started">Android consent was requested. The adapter state will be read again; acceptance alone is not evidence that Bluetooth is on.</string>
+    <string name="hw_bt_request_permission">Request Android Bluetooth permission first; enablement was not requested.</string>
+    <string name="hw_bt_request_busy">An Android consent request is already in progress.</string>
+    <string name="hw_bt_request_transition">Wait for the Android adapter transition, then check again.</string>
+    <string name="hw_bt_request_unavailable">This Android request is unavailable. No device was scanned, paired or automatically enabled.</string>
+    <string name="hw_serial_title">Local virtual serial number</string>
+    <string name="hw_serial_detail">Selected local test value: %1$s. Apply explicitly to an installed, powered-off guest.</string>
+    <string name="hw_serial_scope">This local test identity is not a real Apple serial and does not change the Android serial, unlock Apple services or connect Bluetooth. Power off iOS and stop firmware preparation before applying. Only the serial registry is updated; no firmware reinstallation or automatic reboot.</string>
+    <string name="hw_serial_apply">Apply virtual serial</string>
+    <string name="hw_serial_input">8–32 uppercase letters or digits</string>
+    <string name="hw_serial_invalid">Use exactly 8–32 characters from A–Z and 0–9.</string>
+    <string name="hw_serial_progress">Checking for active root writers and updating in the background; the command wait is limited to 30 seconds…</string>
+    <string name="hw_serial_done">Local virtual serial %1$s was saved. It is visible after the next iOS boot; iOS was not rebooted.</string>
+    <string name="hw_serial_timeout">The update timed out; its final state is unconfirmed. The next registry refresh may apply the selected value. Inspect serial-update.log before explicitly retrying.</string>
+    <string name="hw_serial_failed">The serial update was not confirmed. See the private serial-update.log; do not assume the previous value was preserved.</string>
+    <string name="hw_serial_busy_guest">Not applied: power off iOS and finish firmware preparation first. No guest was stopped automatically.</string>
+    <string name="hw_serial_no_root">Not applied: an installed firmware root and the packaged fwprep executable are required.</string>
+</resources>

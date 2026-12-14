@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 NDK="${ANDROID_NDK:-$HOME/dev/env/android-sdk/ndk/29.0.14206865}"
 CXX="$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -1)/clang++"
+CC="${CXX%clang++}clang"
 TARGET="${IDROID_TARGET:-shell}"
 case "$TARGET" in
   shell|app|local) ;;
@@ -29,7 +30,9 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/fileport.cpp kernel/shm.cpp kernel/darwin.cpp \
+    -o build/host/socktest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/stattest.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/stattest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
@@ -49,9 +52,15 @@ if [ -x "$CXX" ]; then
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/memobjtest.cpp kernel/memobj.cpp kernel/shm.cpp -o build/host/memobjtest
+  # The registry unit keeps virtual services OFF, but links their real dispatchers.
+  # Keep the GPS C ABI: do not feed this C11 source to the C++ driver.
+  "$CC" --target=aarch64-linux-android33 -std=c11 -O2 -ffunction-sections -fdata-sections \
+    -c guest/location/virtual_gps.c -o build/host/connectivity_test_gps_android.o
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/iokittest.cpp kernel/iokit.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/log.cpp \
-    -o build/host/iokittest
+    kernel/virtual_devices.cpp kernel/virtual_core_devices.cpp kernel/fileport.cpp \
+    build/host/connectivity_test_gps_android.o -lm -o build/host/iokittest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
     tests/host/signtest.cpp -o build/host/signtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
@@ -62,6 +71,8 @@ if [ -x "$CXX" ]; then
     tests/host/plainformtest.cpp -o build/host/plainformtest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
+  "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti \
+    tests/host/maps_skip_test.cpp -o build/host/maps_skip_test
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
     tests/host/commpagetest.cpp kernel/commpage.cpp -o build/host/commpagetest
   "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -static -fno-exceptions -fno-rtti -pthread \
@@ -88,7 +99,9 @@ fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
-    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/darwin.cpp -o build/host/socktest
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/socktest.cpp kernel/bsd_net.cpp kernel/fileport.cpp kernel/shm.cpp kernel/darwin.cpp \
+    -o build/host/socktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fileporttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -151,19 +164,26 @@ if [ "$TARGET" = local ] && [ ! -x build/host/shareabletest ]; then
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/shareabletest.cpp kernel/vm.cpp kernel/shm.cpp -o build/host/shareabletest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/maps_skip_test ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/maps_skip_test.cpp -o build/host/maps_skip_test
+fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
   sources=
   for src in kernel/*.cpp; do
     [ "$src" = kernel/main.cpp ] || sources="$sources $src"
   done
+  "${CC_HOST:-cc}" -std=c11 -O2 -c guest/location/virtual_gps.c \
+    -o build/host/connectivity_test_gps_local.o
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -static \
-    tests/host/workqtest.cpp kernel/entry.S $sources -o build/host/workqtest
+    tests/host/workqtest.cpp kernel/entry.S $sources \
+    build/host/connectivity_test_gps_local.o -lm -o build/host/workqtest
 fi
 [ "$1" = build ] && exit 0
 if [ "$TARGET" = local ]; then
   . scripts/device.sh
-  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest
+  chmod 755 build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest build/host/maps_skip_test
   build/host/machotest
   build/host/pathtest
   build/host/fdtest
@@ -182,6 +202,7 @@ if [ "$TARGET" = local ]; then
   build/host/iosurfacetest
   build/host/plainformtest
   build/host/regiontest
+  build/host/maps_skip_test
   build/host/commpagetest
   build/host/aiotest
   build/host/shareabletest
@@ -189,7 +210,7 @@ if [ "$TARGET" = local ]; then
   build/host/workqtest
   exec build/host/locktest
 fi
-adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest /data/local/tmp/idroid/ >/dev/null
+adb push -q build/host/locktest build/host/pathtest build/host/fdtest build/host/waittest build/host/socktest build/host/stattest build/host/xattrtest build/host/torchtest build/host/wifitest build/host/fileporttest build/host/machotest build/host/msgtest build/host/memobjtest build/host/iokittest build/host/signtest build/host/framehinttest build/host/iosurfacetest build/host/plainformtest build/host/regiontest build/host/commpagetest build/host/aiotest build/host/shareabletest build/host/threadinfotest build/host/maps_skip_test /data/local/tmp/idroid/ >/dev/null
 adb shell /data/local/tmp/idroid/machotest
 adb shell /data/local/tmp/idroid/pathtest
 adb shell /data/local/tmp/idroid/fdtest
@@ -208,6 +229,7 @@ adb shell /data/local/tmp/idroid/framehinttest
 adb shell /data/local/tmp/idroid/iosurfacetest
 adb shell /data/local/tmp/idroid/plainformtest
 adb shell /data/local/tmp/idroid/regiontest
+adb shell /data/local/tmp/idroid/maps_skip_test
 adb shell /data/local/tmp/idroid/commpagetest
 adb shell /data/local/tmp/idroid/aiotest
 adb shell /data/local/tmp/idroid/shareabletest

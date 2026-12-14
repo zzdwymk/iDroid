@@ -49,6 +49,7 @@ Table* table;
 struct Queue { int send, receive; };
 Queue shared[8];
 unsigned nshared;
+detail::NativeEndpoints native_endpoints;
 
 bool private_pair(int& first, int& second, int minimum = kPrivate) {
   int pair[2];
@@ -271,8 +272,11 @@ bool raise_open_files(rlimit& was, rlimit& now) {
 
 // All tasks must retain the same queue endpoints across forks. Only
 // reserve descriptors actually allocated, not the entire high range.
+bool register_native_endpoint(int fd) { return native_endpoints.add(fd); }
+bool is_native_endpoint(int fd) { return native_endpoints.contains(fd); }
 bool is_endpoint(int fd) {
   if (fd < kPrivate) return false;
+  if (is_native_endpoint(fd)) return true;
   if (fd == client || fd == server) return true;
   for (unsigned i = 0; i < nshared; ++i)
     if (fd == shared[i].send || fd == shared[i].receive) return true;
@@ -341,6 +345,7 @@ void collect() {
 }
 
 uint64_t keep(int fd) {
+  if (is_native_endpoint(fd)) { errno = EBADF; return 0; }
   struct stat st;
   if (fstat(fd, &st) < 0) return 0;
   bool queued = S_ISREG(st.st_mode);

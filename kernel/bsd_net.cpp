@@ -31,6 +31,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -999,6 +1000,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     for (uint32_t i = 0; i < count; ++i) {
       int fd;
       memcpy(&fd, p + at + kDarwinCmsgHeader + 4 * i, 4);
+      if (fileport::is_native_endpoint(fd)) return d::EBADF_;
       if (torch::is_writable_fd(fd)) return d::EPERM_;
       fds.push_back(fd);
     }

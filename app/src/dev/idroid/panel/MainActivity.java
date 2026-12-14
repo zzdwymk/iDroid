@@ -29,6 +29,11 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
+    private LocationLink location;      // opt-in host collection, not guest Maps injection
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener locationPreference =
+            (prefs, key) -> {
+                if (SettingsActivity.LOCATION_ENABLED.equals(key)) updateLocationCollection();
+            };
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
     private android.media.AudioManager audio;
@@ -168,7 +173,13 @@ public final class MainActivity extends Activity {
         panel = new PanelView(this);
         link = new PanelLink(panel, this);
         panel.setLink(link);
-        if (device.ios()) homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
+        if (device.ios()) {
+            homeReady = new HomeReady(this, panel, new GuestShare(this, device.home(this)));
+            try { location = new LocationLink(this, Kernel.home(this)); }
+            catch (RuntimeException e) { android.util.Log.w("iDroid", "Host location unavailable", e); }
+            if (location != null) getSharedPreferences(SettingsActivity.HW_PREFS, MODE_PRIVATE)
+                    .registerOnSharedPreferenceChangeListener(locationPreference);
+        }
         if (watch) setContentView(withWatchCase(panel));
         else if (mac) {
             setContentView(withMacControls(panel));
@@ -505,6 +516,16 @@ public final class MainActivity extends Activity {
         catch (IllegalStateException | IllegalArgumentException e) { android.util.Log.w("iDroid", "PiP unavailable", e); }
     }
 
+    /** Never collect for macOS/watchOS, Settings, the background or picture-in-picture. */
+    private void updateLocationCollection() {
+        if (location == null) return;
+        boolean enabled = Device.current(this).ios() && resumed && panel != null
+                && !isInPictureInPictureMode() && getSharedPreferences(SettingsActivity.HW_PREFS, MODE_PRIVATE)
+                .getBoolean(SettingsActivity.LOCATION_ENABLED, false);
+        if (enabled) location.start(true);
+        else location.stop();
+    }
+
     private void openCameraLink() {
         if (camera != null) return;
         try { camera = new CameraLink(this); }
@@ -518,6 +539,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            if (location != null) location.stop();
             panel.cancelTouches();
             if (camera != null) { camera.close(); camera = null; }
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -526,6 +548,7 @@ public final class MainActivity extends Activity {
             if (panel.isPanelOn()) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (resumed) {
                 openCameraLink();
+                updateLocationCollection();
                 applyImmersiveMode();
                 updatePip();
             }
@@ -550,6 +573,9 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         syncMacDisplay();
+        // Application callbacks normally follow onResume; make this owner explicit first.
+        if (location != null) location.onActivityResumed(this);
+        updateLocationCollection();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac && macControls != null) {
@@ -565,6 +591,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (location != null) {
+            location.stop();
+            location.onActivityPaused(this);
+        }
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         pendingQuickActions = false;
@@ -797,6 +827,12 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (location != null) {
+            getSharedPreferences(SettingsActivity.HW_PREFS, MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(locationPreference);
+            location.close();
+            location = null;
+        }
         if (Kernel.onEnd == end) Kernel.onEnd = null;
         if (mac && isFinishing()) MacExternalDisplay.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
         super.onDestroy();

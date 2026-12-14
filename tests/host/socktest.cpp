@@ -27,6 +27,7 @@
 
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
+#include "../../kernel/fileport.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
@@ -265,9 +266,77 @@ static void necp_monitor() {
   test_root = "/";
 }
 
+// Exercise the production sendmsg guard with an exact, real descriptor registry.
+// ARM64 links fileport.cpp; the portable host wrapper uses the same NativeEndpoints
+// implementation without importing fileport's Android-only signal/ucontext layout.
+static void native_endpoint_rights() {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) {
+    check("SCM_RIGHTS socketpair", false);
+    return;
+  }
+  int low = open("/dev/null", O_RDONLY);
+  int native = low < 0 ? -1 : fcntl(low, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  int ordinary = low < 0 ? -1 : fcntl(low, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  check("native registry rejects low/invalid descriptors",
+        low >= 0 && !fileport::register_native_endpoint(low) &&
+        !fileport::register_native_endpoint(-1));
+  check("native registry protects only the registered high descriptor",
+        native >= fileport::kPrivate && ordinary >= fileport::kPrivate && native != ordinary &&
+        fileport::register_native_endpoint(native) && fileport::register_native_endpoint(native) &&
+        fileport::is_native_endpoint(native) && !fileport::is_native_endpoint(ordinary));
+
+  struct Header {
+    uint64_t name;
+    uint32_t name_len;
+    iovec* iov;
+    int32_t count;
+    uint64_t control;
+    uint32_t control_len, flags;
+  };
+  static_assert(sizeof(Header) == 48);
+  constexpr size_t kHeader = 4096, kIov = 4160, kControl = 4224, kByte = 4288;
+  *P<iovec>(kIov) = {gmem + kByte, 1};
+  gmem[kByte] = 'N';
+  *P<Header>(kHeader) = {0, 0, P<iovec>(kIov), 1, G(kControl), 16, 0};
+  auto send_right = [&](int fd) {
+    const uint32_t control[4] = {16, 0xffff, SCM_RIGHTS, static_cast<uint32_t>(fd)};
+    memcpy(gmem + kControl, control, sizeof control);
+    return call(B_sendmsg, {static_cast<uint64_t>(pair[0]), G(kHeader), 0});
+  };
+  auto rejected = send_right(native);
+  check("sendmsg rejects native endpoint with Darwin EBADF",
+        rejected.err == 9 && !readable(pair[1]));
+  auto sent = send_right(ordinary);
+  char byte = 0;
+  iovec data{&byte, 1};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  msg.msg_iov = &data;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof control;
+  ssize_t n = recvmsg(pair[1], &msg, MSG_DONTWAIT);
+  cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  int received = -1;
+  if (n == 1 && c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+      c->cmsg_len == CMSG_LEN(sizeof(int))) memcpy(&received, CMSG_DATA(c), sizeof received);
+  check("sendmsg passes an unregistered high descriptor via real SCM_RIGHTS",
+        !sent.err && sent.v0 == 1 && n == 1 && byte == 'N' && received >= 0 &&
+        (fcntl(received, F_GETFL) & O_ACCMODE) == O_RDONLY);
+  check("rejected native endpoint remains open", native >= 0 && fcntl(native, F_GETFD) >= 0);
+  if (received >= 0) close(received);
+  if (ordinary >= 0) close(ordinary);
+  if (low >= 0) close(low);
+  close(pair[0]);
+  close(pair[1]);
+  // The protected native descriptor is intentionally not recycled before exit.
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (!guest_map()) return 1;
+  native_endpoint_rights();
   necp_monitor();
 
   // A listener on the loopback and one connection to it.

@@ -25,6 +25,7 @@
 #include "isa_compat.h"
 #include "log.h"
 #include "maps_reader.h"
+#include "maps_skip.h"
 #include "path.h"
 #include "proc.h"
 #include "region_notes.h"
@@ -569,10 +570,17 @@ void visit_maps(uint64_t addr, Visit visit) {
   if (fd < 0) return;
   size_t ll = 0;
   bool done = false;
+  bool before_candidate = true;
   ssize_t got;
   auto parse_line = [&]() {
     g_maps_line[ll] = 0;
     ll = 0;
+    // Once a line needs the full parser, leave later lines on the original path.
+    // This avoids repeated prefix work for a full scan, without relying on sorted input.
+    if (before_candidate) {
+      if (maps_line_ends_before(g_maps_line, addr)) return;
+      before_candidate = false;
+    }
     unsigned long long lo = 0, hi = 0, off = 0;
     char perms[8] = {};
     int pos = 0;

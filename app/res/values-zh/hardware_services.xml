@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="hw_title">联网与硬件支持</string>
+    <string name="hw_detail">Guest 联网检查、Android 定位与蓝牙、本地虚拟序列号</string>
+    <string name="hw_scope">Android 权限获准或宿主适配器已开启，不代表 iOS 对应功能已经接通。</string>
+    <string name="hw_network_scope">运行既有的真实 Guest 检查，区分 Android 联网与 Guest IPv4、DNS、HTTPS 状态。不会登录 Apple，也不代表 App Store 已可用。</string>
+    <string name="hw_location_title">Android 定位（仅上游采集）</string>
+    <string name="hw_location_toggle">允许前台定位采集</string>
+    <string name="hw_location_off">已关闭，不采集位置。</string>
+    <string name="hw_location_on">已主动开启且 Android 权限已获准。仅主 iOS 面板处于 resumed 前台时采集；设置页、后台及画中画均不采集。</string>
+    <string name="hw_location_permission">缺少 Android 定位权限。请主动打开开关以请求授权。</string>
+    <string name="hw_location_pending">等待 Android 授权；授权成功前保持关闭。</string>
+    <string name="hw_location_denied">未获得授权，采集保持关闭，不会自动重复弹出请求。</string>
+    <string name="hw_location_unavailable">无法打开 Android 授权请求，采集保持关闭。</string>
+    <string name="hw_location_scope">这里只实现主动开启的 Android 定位采集与私有宿主快照。iOS locationd / 地图消费链尚未接通，不能称为地图定位已修复。允许大致位置权限；不请求后台或模拟定位。</string>
+    <string name="hw_location_android_settings">打开 Android 定位设置</string>
+    <string name="hw_bluetooth_title">Android 蓝牙（仅宿主状态）</string>
+    <string name="hw_bt_inactive">当前未观察 Android 蓝牙适配器。</string>
+    <string name="hw_bt_permission">需要 Android 蓝牙权限。</string>
+    <string name="hw_bt_absent">未找到 Android 蓝牙适配器。</string>
+    <string name="hw_bt_off">Android 蓝牙适配器已关闭。</string>
+    <string name="hw_bt_turning_on">Android 蓝牙适配器正在开启，尚未开启成功。</string>
+    <string name="hw_bt_on">Android 蓝牙适配器已开启；iOS 蓝牙仍未接通。</string>
+    <string name="hw_bt_turning_off">Android 蓝牙适配器正在关闭。</string>
+    <string name="hw_bt_unknown">Android 蓝牙适配器状态未知。</string>
+    <string name="hw_bt_permission_button">请求 Android 蓝牙授权</string>
+    <string name="hw_bt_enable_button">请求 Android 开启蓝牙</string>
+    <string name="hw_bt_scope">仅检查 Android 权限和适配器状态，尚无 iOS 蓝牙 HCI / bluetoothd 通道。按钮不会扫描或配对设备，不会绕过 Android 同意界面自动开启蓝牙。</string>
+    <string name="hw_bt_request_started">已请求 Android 同意界面，之后会重新读取适配器状态；点击同意并不等于蓝牙已开启。</string>
+    <string name="hw_bt_request_permission">请先主动请求 Android 蓝牙授权，本次未请求开启。</string>
+    <string name="hw_bt_request_busy">已有 Android 同意请求正在处理。</string>
+    <string name="hw_bt_request_transition">请等待 Android 蓝牙适配器完成状态切换后再检查。</string>
+    <string name="hw_bt_request_unavailable">当前无法发起此 Android 请求；未扫描、配对或自动开启任何设备。</string>
+    <string name="hw_serial_title">本地虚拟序列号</string>
+    <string name="hw_serial_detail">所选本地测试值：%1$s。需要主动应用到已安装且已关机的 Guest。</string>
+    <string name="hw_serial_scope">这是本地测试身份，不是真实 Apple 序列号；不修改 Android 序列号、不解锁 Apple 服务，也不接通蓝牙。应用前请关闭 iOS 并停止固件准备。仅更新序列号注册表，不重装固件，不自动重启。</string>
+    <string name="hw_serial_apply">应用虚拟序列号</string>
+    <string name="hw_serial_input">8–32 位大写字母或数字</string>
+    <string name="hw_serial_invalid">只能使用 8–32 位 A–Z 大写字母或 0–9 数字。</string>
+    <string name="hw_serial_progress">正在后台检查 root 写入进程并更新；命令等待最多 30 秒…</string>
+    <string name="hw_serial_done">已保存本地虚拟序列号 %1$s，下次启动 iOS 后可见；未自动重启 iOS。</string>
+    <string name="hw_serial_timeout">更新超时，最终状态未确认。下次注册表刷新可能采用所选值；请先检查 serial-update.log，再决定是否主动重试。</string>
+    <string name="hw_serial_failed">序列号更新未确认。请查看私有 serial-update.log；不能假定之前的值已保留。</string>
+    <string name="hw_serial_busy_guest">未应用：请先关闭 iOS 并完成固件准备。没有自动停止 Guest。</string>
+    <string name="hw_serial_no_root">未应用：需要已安装的固件 root 和打包的 fwprep 可执行文件。</string>
+</resources>

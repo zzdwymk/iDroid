@@ -30,14 +30,27 @@
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
+#include "../../kernel/virtual_core_devices.hpp"
+#include "../../kernel/virtual_devices.hpp"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
-// so is path resolution (kernel/path.cpp), which finds the registry.
+// so is path resolution (kernel/path.cpp), which finds the registry. The virtual
+// dispatchers are real, explicitly default-OFF implementations, not success stubs.
 namespace idroid {
 
 int create_host_thread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*) { return 0; }
+
+namespace trap {
+// This registry/HID unit has no guest OOL memory. Fail loudly if it crosses that
+// boundary, rather than manufacturing a successful or unchecked guest copy.
+bool copy_in(void*, uint64_t, size_t) {
+  fputs("iokittest: unexpected guest OOL copy outside the registry unit\n", stderr);
+  abort();
+}
+}  // namespace trap
 
 namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
@@ -436,6 +449,14 @@ int main() {
   }
 
   shm::init();
+  virtual_devices::init(false);
+  expect("real virtual devices default OFF", virtual_devices::present(), 0);
+  expect("real virtual core accepts default OFF", virtual_core_devices::init(false, nullptr), 1);
+  expect("real virtual core default OFF", virtual_core_devices::present(), 0);
+  expect("software SEP compatibility default OFF", virtual_core_devices::compatibility_enabled(), 0);
+  constexpr int32_t noDevice = static_cast<int32_t>(0xe00002c0);
+  expect("default GPS open fails closed", virtual_devices::open(IDROID_VD_GPS_SERVICE, 0), noDevice);
+  expect("default SEP open fails closed", virtual_core_devices::open(IDROID_VC_SEP_SERVICE, 0), noDevice);
   iokit::init();
   path::set_root(root);
 
@@ -465,6 +486,12 @@ int main() {
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
+  for (const char* serviceName : {IDROID_VD_BLUETOOTH_SERVICE, IDROID_VD_GPS_SERVICE,
+                                IDROID_VC_SEP_SERVICE, IDROID_VC_BASEBAND_SERVICE}) {
+    std::string serviceClass;
+    putCStr(serviceClass, serviceName);
+    expect(serviceName, ask(2860, 0, serviceClass), notFound);
+  }
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
