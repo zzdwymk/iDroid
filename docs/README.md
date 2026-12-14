@@ -15,6 +15,19 @@ Developer and technical documentation for iDroid.
   workarounds (for GPU architecture, build, tests, and benchmarks, see
   [gpu/README.md](../gpu/README.md)).
 
+## Performance experiments
+
+- [Phase 1 baseline](performance/baseline.md) — measured rendering and call-cost baseline.
+- [Phase 2 round 1](performance/phase2-round1.md) — GPU/IPC decomposition and pass hotspots.
+- [Phase 4 round 1](performance/phase4-round1.md) — reversible Android power-policy
+  contrasts, device-clock frame boundaries, and system/thermal observations.
+- [Phase 2 round 2](performance/phase2-round2.md) — opt-in Lifecycle/CB timing, preserved GPU evidence, and clock attribution limits.
+- [Phase 3 round 1](performance/phase3-round1.md) — native controls, actual-Mach probe source, and IPC/synchronization attribution.
+- [Phase 4 round 2](performance/phase4-round2.md) — four new ABBA blocks and separately measured Android-native controls.
+- [Android state protocol](performance/android-state-protocol.md) — independent foreground/PiP recovery and isolated CPU/cache research plans.
+- [Phase 5 regression gate](performance/phase5-regression.md) — fail-closed matched-build comparisons; current evidence remains incomplete.
+- [Official 0.7.1 live verification](performance/v071-live.md) — native Android touch, sampling-coverage review, GPU/IPC and bounded recovery evidence.
+
 ## Top-level project files
 
 - [README.md](../README.md) — user-facing overview, demo, requirements, and quick start.

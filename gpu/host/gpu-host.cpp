@@ -91,6 +91,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "phase2_timing.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -208,6 +209,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_verbose = false;
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_phase2_timing = false;  // --phase2-timing: host wall/thread CPU stages and queue observations
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 double g_slow_ms = 0;  // --slow MS: a line with what a command buffer holds when it ran MS or longer
@@ -1023,11 +1025,17 @@ class Host {
   // posted all the same).
   template <typename Gone>
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type, std::vector<uint8_t>* reply,
-               uint64_t* out_seqno, Gone gone) {
+               uint64_t* out_seqno, Gone gone, phase2::Lifecycle* timing = nullptr) {
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t seqno;
+    phase2::Stamp stage = phase2::sample(timing != nullptr, phase2::now);
     {
       std::lock_guard<std::mutex> posting(post_lock_);
+      if (timing) {
+        const auto now = phase2::now();
+        timing->post_lock = phase2::between(stage, now);
+        stage = now;
+      }
       RgfxMsgHeader h = {};
       memcpy(&h, message.data(), sizeof h);
       h.size = static_cast<uint32_t>(message.size());
@@ -1040,6 +1048,13 @@ class Host {
            spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
         std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
+      }
+      if (timing) {
+        const auto now = phase2::now();
+        timing->ring_room = phase2::between(stage, now);
+        timing->seqno = seqno;
+        timing->reply_type = reply_type;
+        stage = now;
       }
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
@@ -1058,6 +1073,11 @@ class Host {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
     }
+    if (timing) {
+      const auto now = phase2::now();
+      timing->publish = phase2::between(stage, now);
+      stage = now;
+    }
     if (out_seqno) *out_seqno = seqno;
     if (reply_type == 0) return kIOReturnSuccess;
     std::unique_lock<std::mutex> hold(lock_);
@@ -1075,6 +1095,7 @@ class Host {
     }
     if (r == kIOReturnSuccess && reply) *reply = std::move(waiters_[seqno].reply);
     waiters_.erase(seqno);
+    if (timing) timing->reply_wait = phase2::between(stage, phase2::now());
     return r;
   }
   int32_t post(std::vector<uint8_t> message, uint32_t reply_type = 0, std::vector<uint8_t>* reply = nullptr) {
@@ -1364,7 +1385,25 @@ class Host {
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
+    phase2::Lifecycle timing;
+    auto* measured = g_phase2_timing && rq.op == gpulink::kMethod && rq.selector == kRgfxAccelMethodSubmit
+                         ? &timing : nullptr;
+    if (measured) timing.began = phase2::now();
+    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out, measured);
+    if (measured) {
+      const auto total = phase2::between(timing.began, phase2::now());
+      say("perf-life v=1 client=%llu context=%u type=%u object=%llu seq=%llu route=%s reply_type=%u status=%d "
+          "host_ns=%lld wall_ns=%lld cpu_ns=%lld post_lock_wall_ns=%lld post_lock_cpu_ns=%lld "
+          "ring_room_wall_ns=%lld ring_room_cpu_ns=%lld publish_wall_ns=%lld publish_cpu_ns=%lld "
+          "reply_wait_wall_ns=%lld reply_wait_cpu_ns=%lld",
+          (unsigned long long)c.id, c.context, timing.type, (unsigned long long)timing.object,
+          (unsigned long long)timing.seqno, timing.route, timing.reply_type, r,
+          (long long)timing.began.wall, (long long)total.wall, (long long)total.cpu,
+          (long long)timing.post_lock.wall, (long long)timing.post_lock.cpu,
+          (long long)timing.ring_room.wall, (long long)timing.ring_room.cpu,
+          (long long)timing.publish.wall, (long long)timing.publish.cpu,
+          (long long)timing.reply_wait.wall, (long long)timing.reply_wait.cpu);
+    }
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -1420,7 +1459,7 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out, phase2::Lifecycle* timing) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -1644,11 +1683,13 @@ class Host {
         uint64_t obj_id = 0;
         memcpy(&type, struct_in, sizeof type);
         memcpy(&obj_id, struct_in + sizeof(RgfxMsgHeader), sizeof obj_id);
+        if (timing) timing->type = type, timing->object = obj_id;
         // Creates and destroys of the client's own objects only.
         if (!c.has_context || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
           return kIOReturnBadArgument;
         // A destroy of one of the client's queues goes the way QueueDestroy does.
         if (rgfxSubmitRoutesQueueDestroy(type) && destroy_queue_if_tracked(c, obj_id)) {
+          if (timing) timing->route = "queue_destroy";
           out[0] = 0;
           return kIOReturnSuccess;
         }
@@ -1666,6 +1707,7 @@ class Host {
           memcpy(key.data(), struct_in + offsetof(RgfxHeapTextureSizeAndAlign, desc), key.size());
           RgfxSizeAndAlign cached = {};
           if (lookup_size_cache(key, &cached)) {
+            if (timing) timing->route = "size_cache";
             cached.header.seqno = 0;
             const auto* raw = reinterpret_cast<const uint8_t*>(&cached);
             const size_t n = std::min<size_t>({sizeof(cached), rq.struct_out_max, kLifecycleReplyMax});
@@ -1695,6 +1737,7 @@ class Host {
             }
           }
           if (cached.size() >= sizeof(RgfxPipelineReflection)) {
+            if (timing) timing->route = "refusal_cache";
             uint64_t seqno;
             {
               std::lock_guard<std::mutex> posting(post_lock_);
@@ -1703,6 +1746,7 @@ class Host {
             RgfxPipelineReflection refl;
             memcpy(&refl, cached.data(), sizeof refl);
             refl.header.seqno = seqno;
+            if (timing) timing->seqno = seqno;
             refl.obj_id = obj_id;
             memcpy(cached.data(), &refl, sizeof refl);
             out[0] = seqno;
@@ -1743,7 +1787,8 @@ class Host {
         std::vector<uint8_t> message(struct_in, struct_in + size);
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface))
           prepare_surface_texture(c, message);
-        int32_t r = post(std::move(message), reply_type, &reply, &seqno, gone);
+        if (timing) timing->route = "posted";
+        int32_t r = post(std::move(message), reply_type, &reply, &seqno, gone, timing);
         bool closed_since;
         {
           std::lock_guard<std::mutex> hold(lock_);
@@ -2187,6 +2232,21 @@ class Host {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
       if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
+      if (g_phase2_timing && words[1] >= sizeof(RgfxMsgHeader) &&
+          (words[0] == RGFX_EVT_CB_SUBMITTED || words[0] == RGFX_EVT_CB_SCHEDULED || words[0] == RGFX_EVT_CB_COMPLETE)) {
+        const auto observed = phase2::now();
+        RgfxMsgHeader h;
+        memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
+        RgfxCbComplete done{};
+        const bool full = words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof done;
+        if (full) memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+        say("perf-cb v=1 client=%llu context=%u queue=%llu seq=%llu event=%s host_ns=%lld "
+            "gpu_start_ns=%llu gpu_end_ns=%llu status=%lld",
+            (unsigned long long)c.id, c.context, (unsigned long long)q.create.obj_id, (unsigned long long)h.seqno,
+            words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" : "scheduled",
+            (long long)observed.wall, (unsigned long long)done.gpu_start_ns, (unsigned long long)done.gpu_end_ns,
+            full ? (long long)done.status : -1LL);
+      }
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
@@ -2244,6 +2304,9 @@ class Host {
       memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
       if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
       // A command buffer, in the ring or (too large for it) in a block the ring's record names.
+      const auto observed = phase2::sample(g_phase2_timing, phase2::now);
+      const uint64_t passes_before = c.passes, draws_before = c.draws;
+      const uint64_t computes_before = c.computes, blits_before = c.blits;
       std::vector<uint8_t> large_record;
       auto take_record = [&](size_t len) -> std::vector<uint8_t>& {
         std::vector<uint8_t>& dst = len <= kPostedScratchCap ? posted_scratch_ : large_record;
@@ -2459,6 +2522,15 @@ class Host {
           snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
           std::lock_guard<std::mutex> tracing(trace_lock_);
           posted_text_[{q.create.obj_id, seqno}] = text + tail;
+        }
+        if (g_phase2_timing) {
+          const auto census = phase2::between(observed, phase2::now());
+          say("perf-cb v=1 client=%llu context=%u queue=%llu seq=%llu event=posted host_ns=%lld "
+              "census_wall_ns=%lld census_cpu_ns=%lld bytes=%zu passes=%llu draws=%llu computes=%llu blits=%llu",
+              (unsigned long long)c.id, c.context, (unsigned long long)q.create.obj_id, (unsigned long long)seqno,
+              (long long)observed.wall, (long long)census.wall, (long long)census.cpu, record.size(),
+              (unsigned long long)(c.passes - passes_before), (unsigned long long)(c.draws - draws_before),
+              (unsigned long long)(c.computes - computes_before), (unsigned long long)(c.blits - blits_before));
         }
       }
       at += words[1];
@@ -3282,6 +3354,8 @@ int main(int argc, char** argv) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--phase2-timing")) {
+      g_phase2_timing = g_verbose = true;
     } else if (!strcmp(argv[arg], "--slow") && arg + 1 < argc) {
       g_slow_ms = strtod(argv[++arg], nullptr);
       g_verbose = true;
@@ -3313,7 +3387,7 @@ int main(int argc, char** argv) {
   }
   if (argc - arg != 1) {
     fprintf(stderr,
-            "usage: gpu-host [-v] [--trace|--trace-draws] [--slow MS] [--slow-call MS] [--diag-every S]\n"
+            "usage: gpu-host [-v] [--trace|--trace-draws] [--phase2-timing] [--slow MS] [--slow-call MS] [--diag-every S]\n"
             "                [--display RELAY [--mode WxH]]\n"
             "                [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint] [--driver DIR] SOCKET\n"
@@ -3325,6 +3399,9 @@ int main(int argc, char** argv) {
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
+            "  --phase2-timing  -v, opt-in Lifecycle Submit wall/thread CPU stages and command buffer\n"
+            "                   ring-observation times (not runtime encode or exact queue latency);\n"
+            "                   GPU times kept separate; per-record logs perturb timing\n"
             "  --slow MS        -v, and a line with what a command buffer holds when it ran MS or longer;\n"
             "                   only the slow ones, so it can stay on (--slow-call MS: a call's own line)\n"
             "  --diag-every S   rt's diagnostics and degradation counts on stderr every S seconds\n"

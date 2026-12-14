@@ -19,6 +19,7 @@
 #include "hostlink.h"
 #include "identity.h"
 #include "torch.h"
+#include "trap.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -47,6 +48,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--perf-traps -31,-33,-38,-3[:LIMIT]] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -100,6 +102,9 @@ int main(int argc, char** argv) {
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
+    else if (!strcmp(argv[i], "--perf-traps") && i + 1 < argc) {
+      if (!trap::configure_perf_traps(argv[++i])) usage();
+    }
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];

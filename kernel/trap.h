@@ -32,6 +32,8 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
+// Startup-only, negative trap IDs; default off, <=8 IDs / <=4096 records per thread.
+bool configure_perf_traps(const char* text);
 void dispatch(ucontext_t* uc);
 [[noreturn]] void guest_crashed(int sig);
 

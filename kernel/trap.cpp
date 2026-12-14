@@ -13,12 +13,35 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "log.h"
+#include "perf_trap.hpp"
 #include "signals.h"
 #include "proc.h"
 #include "vm.h"
 
 namespace idroid::trap {
 namespace {
+
+perf::Config g_perf_config{};
+// Native static TLS (Android API >=29), no constructor, destructor or heap path.
+constinit thread_local perf::State g_perf_state __attribute__((tls_model("local-exec"))){};
+struct PerfScope {
+  perf::Token token{};
+  perf::State* state = nullptr;
+  PerfScope(int32_t id, int32_t tid) {
+    if (__builtin_expect(!g_perf_config.count, 1) || !perf::matches(g_perf_config, id)) return;
+    state = &g_perf_state;
+    token = perf::begin(g_perf_config, *state, id, tid, clock_gettime);
+  }
+  ~PerfScope() {
+    if (!token.active) return;
+    perf::finish(token, *state, clock_gettime, [](const perf::Record& record) {
+      auto line = perf::format(record);
+      // One non-retried write, outside the measured interval (can perturb later scheduling).
+      ssize_t ignored = write(kLogFd, line.bytes, line.size);
+      (void)ignored;
+    });
+  }
+};
 
 // The guest's return addresses: lr, then the frame-pointer chain (frames are in guest
 // memory, which is this process's memory).
@@ -39,6 +62,8 @@ void log_frames(int tid, const ucontext_t* uc) {
 }
 
 }  // namespace
+
+bool configure_perf_traps(const char* text) { return perf::parse(text, g_perf_config); }
 
 const char* bsd_name(int n) {
   if (n >= 0 && n < static_cast<int>(sizeof gen::kBsd / sizeof gen::kBsd[0]) && gen::kBsd[n].name)
@@ -61,6 +86,7 @@ void dispatch(ucontext_t* uc) {
   // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
   constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
   if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    PerfScope timing(static_cast<int32_t>(num), c.th ? c.th->host_tid : 0);
     x[0] = commpage::absolute_time();
     return;
   }
@@ -87,7 +113,11 @@ void dispatch(ucontext_t* uc) {
          (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
          (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5]);
     if (log_on(Log::kTrap) && log_on(Log::kCaller)) log_frames(c.th ? c.th->host_tid : 0, uc);
-    uint64_t kr = mach(c, n, a);
+    uint64_t kr;
+    {
+      PerfScope timing(static_cast<int32_t>(num), c.th ? c.th->host_tid : 0);
+      kr = mach(c, n, a);
+    }
     ILOG(kTrap, "[%d] mach %s(%#llx, %#llx, %#llx, %#llx) = %#llx", c.th ? c.th->host_tid : 0,
          mach_name(n), (unsigned long long)a[0], (unsigned long long)a[1],
          (unsigned long long)a[2], (unsigned long long)a[3], (unsigned long long)kr);
