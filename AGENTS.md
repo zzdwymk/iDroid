@@ -1,3 +1,49 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# 个人仓库强制分支与 Agent 工作规范
+
+本节适用于每一个在 `zzdwymk/iDroid` 工作的 Agent，包含主 Agent、子 Agent、并行队友与后续会话。开始任何写操作前阅读，委派时转述。以下个人仓库规则与后面的上游开发规范必须同时遵守。
+
+## 必须遵守的架构
+
+- `main` **始终是 `tiann/iDroid/main` 的纯镜像**：禁止个人源码、Agent 文档、CI/维护配置或其他自定义提交。仅授权维护流程可以更新它。
+- `custom` 是默认分支，保存个人二次开发、此规范和自动维护/CI 配置。普通开发只在 `custom` 或从它派生的任务分支进行。
+- `archive/*` 是恢复备份，不得重写或删除；旧 `upstream/main` 不是开发目标，以 `main` 为官方基准。
+- 当前分支为 `main`、其他未知分支或 detached HEAD 时先停止写入，检查并说明，不得在官方镜像上临时开发。
+
+## 每个 Agent 开工前
+
+```bash
+git status --short --branch
+git remote -v
+git branch -vv
+git worktree list
+git fetch --no-tags origin
+git fetch --no-tags upstream
+```
+
+确认远端、最新官方基线、个人分支关系、未提交/未推送改动和并行写入者。不得丢弃用户改动、重置他人工作树或删除主 Git 存储。未完成 merge/rebase 时保留现场，使用独立工作树，不强制切换。
+
+## 同步、Rebase、去重及冲突
+
+1. 官方更新只进入 `main`；维护流程在独立临时工作区尝试把 `custom` Rebase 到最新 `main`。
+2. 普通 Agent 不强推 `custom`。只有授权维护流程可在备份及明确旧 SHA 校验后使用显式 `--force-with-lease`。
+3. 冲突即停止：不推送部分 Rebase，不自动选择 ours/theirs，不删除冲突功能；保留远端 `custom` 原 SHA，输出报告并通过 GitHub Issue 通知用户。
+4. 只自动删除 Git 可证明与官方等价的补丁或变为空的提交。语义相似但代码不同的功能必须先给出差分、回归测试和替代证据，不擅自删除。
+5. 成功更新 `custom` 后由 CI 构建并测试。CI 失败、冲突或未完成验证时如实报告，不宣称最终代码已通过。
+
+## 团队协作与安全
+
+- 并行任务必须声明互不重叠的写入范围；集成者检查最终 diff 并运行相关测试，等待必要队友和 CI 结果。
+- 不提取、打印或提交个人 Token、SSH 私钥、证书；维护密钥存入仅 `custom` 可用的受限环境，源码 CI 不获得该密钥。
+- 保留上游许可与 DCO sign-off；不提交 Apple 固件/提取物、构建产物或不兼容许可代码；不擅自操作用户手机或清除 Data。
+- 不把 cron 配置存在、手动任务成功或仅编译成功当成定时派发/最终验证成功。若使用本机兜底，明确其开机、未休眠、登录和网络条件。
+- 先遵守系统/开发者指令和用户当前明确要求；本规范不授权绕过更高优先级限制。冲突或无法安全继续时停止并报告。
+
+---
+
+# 上游原始开发规范（完整保留）
+
 # AGENTS.md
 
 Guidance for coding agents working in the iDroid repository. Read this file first; load the
