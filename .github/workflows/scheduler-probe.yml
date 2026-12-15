@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Verify automation scheduler
+'on':
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.repository == 'zzdwymk/iDroid' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Record actual event delivery
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          printf "event=%s ref=%s sha=%s\n" "$EVENT" "$GITHUB_REF" "$GITHUB_SHA"
+          echo "Scheduler event: $EVENT" >> "$GITHUB_STEP_SUMMARY"
