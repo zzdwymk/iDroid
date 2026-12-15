@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Maintain official main and custom
+
+'on':
+  schedule:
+    # Keep runs away from the busiest top-of-hour minutes.
+    - cron: '7-59/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      retry_custom:
+        description: Retry the same custom commit after a reported conflict
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idroid-main-custom-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    if: github.repository == 'zzdwymk/iDroid' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Only the automation default branch can access the repository deploy key.
+    environment: upstream-sync
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      status: ${{ steps.sync.outputs.status }}
+      main_sha: ${{ steps.sync.outputs.main_sha }}
+      custom_before: ${{ steps.sync.outputs.custom_before }}
+      custom_after: ${{ steps.sync.outputs.custom_after }}
+      conflict: ${{ steps.sync.outputs.conflict }}
+      error_stage: ${{ steps.sync.outputs.error_stage }}
+      process_exit_code: ${{ steps.sync.outputs.process_exit_code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Honor unresolved custom conflicts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_CUSTOM: ${{ inputs.retry_custom }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          def get(path):
+              return subprocess.check_output(['gh', 'api', '--hostname', 'github.com', path], text=True)
+          sha = json.loads(get('repos/zzdwymk/iDroid/git/ref/heads/custom'))['object']['sha']
+          if not re.fullmatch('[0-9a-f]{40}', sha):
+              raise RuntimeError('Invalid custom SHA')
+          issues = json.loads(get('repos/zzdwymk/iDroid/issues?state=open&sort=updated&direction=desc&per_page=100'))
+          blocked = any(issue.get('title') == '[automation] custom Rebase needs attention'
+                        and f'<!-- idroid-custom-blocked {sha} -->' in (issue.get('body') or '')
+                        and issue.get('user', {}).get('login') == 'github-actions[bot]'
+                        and 'pull_request' not in issue
+                        for issue in issues)
+          pause = sha if blocked and os.environ.get('RETRY_CUSTOM') != 'true' else ''
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'PAUSE_CUSTOM_SHA={pause}\n')
+          if pause:
+              print('custom is paused after an unresolved conflict; main will still synchronize.')
+          PY
+
+      - name: Prepare repository-only SSH credential
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_KEY: ${{ secrets.UPSTREAM_SYNC_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$SYNC_KEY" ]] || { echo '::error::Missing maintenance deploy key'; exit 1; }
+          umask 077
+          runner_dir="$(realpath "$RUNNER_TEMP")"
+          key_file="$(realpath -m "$runner_dir/idroid-maintenance-key")"
+          [[ "$key_file" == "$runner_dir/idroid-maintenance-key" ]]
+          hosts_file="$runner_dir/idroid-maintenance-known-hosts"
+          printf '%s\n' "$SYNC_KEY" > "$key_file"
+          unset SYNC_KEY
+          gh api --hostname github.com meta --jq '.ssh_keys[] | "github.com " + .' > "$hosts_file"
+          echo "GIT_SSH_COMMAND=ssh -i '$key_file' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts_file'" >> "$GITHUB_ENV"
+
+      - name: Synchronize main and safely rebase custom
+        id: sync
+        env:
+          TEST_MODE: '0'
+          SYNC_REPORT_DIR: ${{ runner.temp }}/idroid-maintenance-report
+        shell: bash
+        run: |
+          set +e
+          bash .github/scripts/sync-rebase.sh
+          code=$?
+          echo "process_exit_code=$code" >> "$GITHUB_OUTPUT"
+          # Keep the job alive for artifact upload; the final step enforces failure.
+          exit 0
+
+      - name: Preserve maintenance evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: maintenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/idroid-maintenance-report
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove temporary private key
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_dir="$(realpath "$RUNNER_TEMP")"
+          key_file="$(realpath -m "$runner_dir/idroid-maintenance-key")"
+          [[ "$key_file" == "$runner_dir/idroid-maintenance-key" ]]
+          if [[ -e "$key_file" || -L "$key_file" ]]; then
+            [[ -f "$key_file" && ! -L "$key_file" ]]
+            rm -- "$key_file"
+          fi
+
+      - name: Enforce the maintenance result
+        if: always()
+        env:
+          STATUS: ${{ steps.sync.outputs.status }}
+          PROCESS_EXIT_CODE: ${{ steps.sync.outputs.process_exit_code }}
+        shell: bash
+        run: |
+          [[ ( "$STATUS" == success || "$STATUS" == paused ) && "$PROCESS_EXIT_CODE" == 0 ]] || {
+            echo "::error::Maintenance stopped: status=$STATUS, process_exit=$PROCESS_EXIT_CODE. See the issue and report."
+            exit 1
+          }
+
+  notify:
+    needs: maintain
+    if: always() && github.repository == 'zzdwymk/iDroid' && github.ref == 'refs/heads/automation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download maintenance report when available
+        if: always()
+        uses: actions/download-artifact@v7
+        with:
+          name: maintenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/idroid-maintenance-report
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: Update the single maintenance issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAINTENANCE_JOB_RESULT: ${{ needs.maintain.result }}
+          MAINTENANCE_STATUS: ${{ needs.maintain.outputs.status }}
+          MAIN_SHA: ${{ needs.maintain.outputs.main_sha }}
+          CUSTOM_BEFORE: ${{ needs.maintain.outputs.custom_before }}
+          CUSTOM_AFTER: ${{ needs.maintain.outputs.custom_after }}
+          CONFLICT: ${{ needs.maintain.outputs.conflict }}
+          ERROR_STAGE: ${{ needs.maintain.outputs.error_stage }}
+          PROCESS_EXIT_CODE: ${{ needs.maintain.outputs.process_exit_code }}
+          REPORT_DIR: ${{ runner.temp }}/idroid-maintenance-report
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/notify-maintenance.py
+
+  keepalive:
+    # Heartbeats use the GitHub token only and can mutate only automation.
+    needs: maintain
+    if: >-
+      always() && github.repository == 'zzdwymk/iDroid'
+      && github.ref == 'refs/heads/automation'
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Keep the default-branch schedule active after long inactivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/keepalive.py
