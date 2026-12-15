@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Custom CI
+
+'on':
+  push:
+    branches: [custom]
+  pull_request:
+    branches: [custom]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: >-
+      github.repository == 'zzdwymk/iDroid' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'custom') ||
+       github.ref == 'refs/heads/custom')
+    permissions:
+      contents: read
+    uses: zzdwymk/iDroid/.github/workflows/custom-ci-reusable.yml@automation
