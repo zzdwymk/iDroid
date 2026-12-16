@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Schedule dispatch probe
+run-name: Schedule probe (${{ github.event_name }})
+
+'on':
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record trigger metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          {
+            printf '# Schedule dispatch probe\n\n'
+            printf 'Event: `%s`\n\n' "$EVENT_NAME"
+            printf 'Schedule: `%s`\n\n' "${EVENT_SCHEDULE:-none}"
+            printf 'Ref: `%s`\n\n' "$REF"
+            printf 'SHA: `%s`\n\n' "$SHA"
+            printf 'Run ID: `%s`\n' "$RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'event=%s schedule=%s ref=%s sha=%s run_id=%s\n' \
+            "$EVENT_NAME" "${EVENT_SCHEDULE:-none}" "$REF" "$SHA" "$RUN_ID"
