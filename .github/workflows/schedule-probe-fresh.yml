@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Fresh schedule registration probe
+run-name: Fresh schedule probe (${{ github.event_name }})
+
+'on':
+  schedule:
+    - cron: '1,6,11,16,21,26,31,36,41,46,51,56 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record scheduled event
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          printf 'event=%s schedule=%s ref=%s sha=%s\n' \
+            "$EVENT_NAME" "$EVENT_SCHEDULE" "$REF" "$SHA"
