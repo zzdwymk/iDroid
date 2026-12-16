@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 name: Maintain official main and custom
+run-name: Branch maintenance (${{ github.event_name }})
 
 'on':
   push:
@@ -48,6 +49,20 @@ jobs:
       error_stage: ${{ steps.sync.outputs.error_stage }}
       process_exit_code: ${{ steps.sync.outputs.process_exit_code }}
     steps:
+      - name: Record maintenance invocation
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '## Branch maintenance invocation\n\n'
+            printf 'Event: `%s`\n\n' "$GITHUB_EVENT_NAME"
+            printf 'Ref: `%s`\n\n' "$GITHUB_REF"
+            printf 'Automation commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'Schedule: `%s`\n' "${EVENT_SCHEDULE:-not a scheduled event}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
