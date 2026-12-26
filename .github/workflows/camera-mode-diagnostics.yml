@@ -1,0 +1,27 @@
+name: Camera mode interface diagnostics
+on:
+  push:
+    branches: [tmp/video-role-probe-6cf]
+permissions:
+  contents: read
+jobs:
+  camera-mode:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile own arm64e CameraZoom with interface probe
+        run: |
+          mkdir -p build/camera
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
+            -std=gnu11 -Wall -Wextra -Werror -dynamiclib -fno-objc-arc -fblocks \
+            -fobjc-exceptions -fno-objc-msgsend-selector-stubs -framework Foundation \
+            -install_name /usr/libexec/idroid-camera-zoom.dylib \
+            guest/camera/CameraZoom.m spikes/camera/camera-mode-probe.m \
+            -o build/camera/idroid-camera-zoom.dylib
+          codesign -fs - build/camera/idroid-camera-zoom.dylib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: camera-mode-probe
+          path: build/camera/idroid-camera-zoom.dylib
+          retention-days: 1
