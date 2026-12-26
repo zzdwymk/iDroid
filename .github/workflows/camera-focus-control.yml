@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Camera focus control diagnostics
+on:
+  push:
+    branches: [tmp/camera-focus-control-ae40]
+permissions:
+  contents: read
+jobs:
+  camera-focus:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile updated camera provider
+        run: sh scripts/build-camera.sh
+      - name: Execute pixel-pool and explicit-refocus protocol regression
+        run: |
+          clang -O2 tests/host/CameraOutputsTest.m -framework Foundation -framework CoreMedia \
+            -framework CoreVideo -framework Accelerate -o /tmp/camera-outputs
+          /tmp/camera-outputs
+      - name: Execute metering geometry and duplicate-window regression
+        run: |
+          mkdir -p build/focus-java
+          javac --release 8 -d build/focus-java app/src/dev/idroid/panel/CameraMetering.java \
+            tests/android/CameraMeteringTest.java
+          java -cp build/focus-java dev.idroid.panel.CameraMeteringTest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: camera-focus-artifacts
+          path: build/camera
+          retention-days: 1

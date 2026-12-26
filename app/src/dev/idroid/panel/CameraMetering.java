@@ -5,15 +5,19 @@ package dev.idroid.panel;
 /** A tap region relative to the active array's top left. */
 final class CameraMetering {
     static final int CLEAR_POINT = 2;
+    static final int REFOCUS = 7;
 
     // Lives with the socket client across Camera2 session restarts.
     static final class Point {
         int command, cropWidth, cropHeight;
 
-        void update(int value, int width, int height) {
-            command = value == CLEAR_POINT ? 0 : value;
+        boolean update(int value, int width, int height) {
+            int next = value == CLEAR_POINT ? 0 : value;
+            boolean changed = command != next || cropWidth != width || cropHeight != height;
+            command = next;
             cropWidth = width;
             cropHeight = height;
+            return changed;
         }
 
         boolean hasPoint() { return command != 0; }

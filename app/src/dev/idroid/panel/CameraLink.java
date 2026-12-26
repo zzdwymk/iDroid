@@ -59,6 +59,8 @@ final class CameraLink implements Closeable {
     private final Handler sender;
     private final HandlerThread jpegThread = new HandlerThread("camera-jpeg");
     private final Handler jpegDecoder;
+    // A/B diagnostic switch; remove it after the duplicate-window comparison.
+    private static final boolean SUPPRESS_DUPLICATE_FOCUS_WINDOWS = false;
     private static final class FpsRequest {
         final int min, max;
         FpsRequest(int min, int max) {
@@ -98,6 +100,7 @@ final class CameraLink implements Closeable {
         volatile FpsRequest requestedFps;
         // Written only by camera handler after validating the live Camera2 source and preview size.
         volatile boolean supportsHighFps;
+        int meteringWindows, duplicateMeteringWindows, refocusRequests, autofocusStarts;
         Client(LocalSocket socket, int peerPid, boolean front, boolean wide) {
             this.socket = socket;
             this.peerPid = peerPid;
@@ -208,9 +211,27 @@ final class CameraLink implements Closeable {
                 String phys = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
                 if (phys != null && !phys.equals(lastPhysicalId)) {
                     lastPhysicalId = phys;
+                    Float appliedZoom = result.get(CaptureResult.CONTROL_ZOOM_RATIO);
+                    Float focalLength = result.get(CaptureResult.LENS_FOCAL_LENGTH);
+                    Float focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+                    FpsRequest guestFps = activeClient == null ? null : activeClient.requestedFps;
                     Log.i("iDroidCamera", "active physical camera -> " + phys
-                            + (zoomRatio == null ? "" : " (zoom " + zoomRatio + ")"));
+                            + " (request zoom " + req.get(CaptureRequest.CONTROL_ZOOM_RATIO)
+                            + ", result zoom " + appliedZoom
+                            + ", focal " + focalLength + " mm, focus " + focusDistance
+                            + " dpt, AF " + af + ", AE " + ae
+                            + ", intent " + req.get(CaptureRequest.CONTROL_CAPTURE_INTENT)
+                            + ", fps " + req.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
+                            + ", guest fps " + (guestFps == null ? "unknown" : guestFps.min + "-" + guestFps.max)
+                            + ", frame " + result.getFrameNumber() + ")");
                 }
+            }
+            if (result.getFrameNumber() % 300 == 0 && activeClient != null) {
+                Client owner = activeClient;
+                Log.i("iDroidCamera", "focus stats: zoom=" + req.get(CaptureRequest.CONTROL_ZOOM_RATIO)
+                        + " physical=" + lastPhysicalId + " AF-mode=" + req.get(CaptureRequest.CONTROL_AF_MODE)
+                        + " windows=" + owner.meteringWindows + " duplicate=" + owner.duplicateMeteringWindows
+                        + " explicit=" + owner.refocusRequests + " starts=" + owner.autofocusStarts);
             }
         }
     };
@@ -352,8 +373,11 @@ final class CameraLink implements Closeable {
                     });
                 } else if (command == CameraFlash.CMD_TARGET_FPS) {
                     int minFps = commands.readUnsignedByte(), maxFps = commands.readUnsignedByte();
+                    Log.i("iDroidCamera", "guest FPS bounds -> " + minFps + "-" + maxFps);
                     active.requestedFps = new FpsRequest(minFps, maxFps);
                     handler.post(() -> applyTargetFps(active));
+                } else if (command == CameraMetering.REFOCUS) {
+                    handler.post(() -> refocus(active));
                 } else if (command >= 128) {
                     int width = commands.readUnsignedShort(), height = commands.readUnsignedShort();
                     handler.post(() -> meter(active, command, width, height));
@@ -784,9 +808,16 @@ final class CameraLink implements Closeable {
         boolean clear = command == CameraMetering.CLEAR_POINT;
         if (clear || command >= 128) {
             if (!clear && (width == 0 || height == 0)) return;
-            client.point.update(command, width, height);
+            boolean changed = client.point.update(command, width, height);
+            if (!clear) {
+                client.meteringWindows++;
+                if (!changed) {
+                    client.duplicateMeteringWindows++;
+                    if (SUPPRESS_DUPLICATE_FOCUS_WINDOWS) return;
+                }
+            }
         } else client.bias = command;
-        if (activeClient != client || session == null || activeFlashCaptureMode != 0) return;
+        if (closed || paused || activeClient != client || session == null || activeFlashCaptureMode != 0) return;
         if (clear && client.scanning) {
             handler.removeCallbacks(releaseFocus);
             releaseFocus.run();
@@ -796,6 +827,17 @@ final class CameraLink implements Closeable {
             repeatPreview(client, command >= 128);
         } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.w("iDroidCamera", "Cannot update metering", e);
+        }
+    }
+
+    private void refocus(Client client) {
+        if (closed || current != client || activeClient != client || paused
+                || session == null || !client.point.hasPoint() || activeFlashCaptureMode != 0) return;
+        client.refocusRequests++;
+        try {
+            repeatPreview(client, true);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+            Log.w("iDroidCamera", "Cannot refocus at the current metering point", e);
         }
     }
 
@@ -832,6 +874,7 @@ final class CameraLink implements Closeable {
                 && supportsMode(cameraInfo, CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES,
                                 CaptureRequest.CONTROL_AF_MODE_AUTO);
         if (scan) {
+            client.autofocusStarts++;
             handler.removeCallbacks(releaseFocus);
             client.scanning = true;
             handler.postDelayed(releaseFocus, 3000);

@@ -39,6 +39,7 @@ extern bool cameraEncoderStarting(void);
 #define CAMERA_CMD_STILL_FLASH_AUTO 4u
 #define CAMERA_CMD_ENABLE_SCENE_META 5u
 #define CAMERA_CMD_TARGET_FPS 6u
+#define CAMERA_CMD_REFOCUS 7u
 
 #define CAMERA_FRAME_TAG_SCENE_META 2u
 #define SCENE_META_AE_STABLE (1u << 0)
@@ -548,8 +549,11 @@ static void send_metering(struct StreamState *state, CFStringRef key, id value) 
   // Observed on 24B156. Fig sends a linear gain (256 at 0 EV, 1024
   // at +2 EV) and windows in thousandths of the delivered frame.
   if (CFEqual(key, CFSTR("AutoFocusNow"))) {
-    if ([value isKindOfClass:[NSNumber class]] && [value boolValue])
-      send_command(state, state->point);
+    // A window update may merely refresh AE/AF metadata. Keep an explicit user
+    // refocus distinct so the host can ignore duplicate windows without losing taps.
+    if ([value isKindOfClass:[NSNumber class]] && [value boolValue]
+        && state->point && state->cropWidth && state->cropHeight)
+      send_command(state, CAMERA_CMD_REFOCUS);
     return;
   }
   if (CFEqual(key, CFSTR("ExposureBias"))) {

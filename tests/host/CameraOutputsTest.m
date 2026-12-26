@@ -70,8 +70,10 @@ static void test_dynamic_outputs(void) {
     assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) == 5);
     assert(commands[0] == 248);
     set(stream, CFSTR("AutoFocusNow"), (CFTypeRef)@YES);
-    assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) == 5);
-    assert(commands[0] == 248);
+    assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) == 1);
+    assert(commands[0] == CAMERA_CMD_REFOCUS);
+    set(stream, CFSTR("AutoFocusNow"), (CFTypeRef)@NO);
+    assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) < 0);
     set(stream, CFSTR("AFWindowParams"), NULL);
     assert(recv(pair[1], commands, sizeof(commands), MSG_DONTWAIT) == 1);
     assert(commands[0] == 2 && !state.point && !state.bias);

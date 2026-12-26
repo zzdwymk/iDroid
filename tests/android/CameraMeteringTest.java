@@ -14,11 +14,20 @@ public final class CameraMeteringTest {
     public static void main(String[] args) {
         // onConfigured reuses this same client state after pause/resume.
         CameraMetering.Point point = new CameraMetering.Point();
-        point.update(196, 1440, 1080);
+        if (!point.update(196, 1440, 1080)) throw new AssertionError("new point must trigger an update");
         if (!point.hasPoint()) throw new AssertionError("real center tap lost");
-        point.update(2, 0, 0);
+        for (int i = 0; i < 100; i++) {
+            if (point.update(196, 1440, 1080))
+                throw new AssertionError("duplicate window must not restart autofocus");
+        }
+        if (!point.update(196, 1920, 1080)) throw new AssertionError("changed crop must be applied");
+        if (!point.update(197, 1920, 1080)) throw new AssertionError("moved point must be applied");
+        if (!point.update(2, 0, 0)) throw new AssertionError("clear must remove the point");
+        if (point.update(2, 0, 0)) throw new AssertionError("duplicate clear must be idempotent");
         if (point.hasPoint() || point.cropWidth != 0 || point.cropHeight != 0)
             throw new AssertionError("reopen would replay a cleared point");
+        if (CameraMetering.REFOCUS == CameraMetering.CLEAR_POINT || CameraMetering.REFOCUS >= 64)
+            throw new AssertionError("refocus opcode must not alias point or EV commands");
 
         check(0, 1920, 128, 0, 384);
         check(0, 1920, 255, 3712, 2304);
